@@ -214,13 +214,6 @@ export function resolveMemberIdentityQuery(query: MemberIdentityQuery, args: {
     handled = true,
   ): MemberIdentityResolution => ({ kind: query.kind, status, source, targetIds, reason, text, needsDirectory, handled });
 
-  if (aliases.length > 1) {
-    return result("ambiguous", "saved_alias", aliases, "ambiguous_saved_alias", "这个称呼对应不止一位群友，你 @ 一下要问的那位？");
-  }
-  if (query.kind !== "self" && aliases.length && explicit.some(id => id !== aliases[0])) {
-    return result("conflict", sourceForAlias, aliases, "target_conflict", "你问的是这个外号对应的人，还是你 @ 或引用的那位？");
-  }
-
   const literalAt = /^@(\d+)$/u.exec(query.label)?.[1];
   const mentionIds = realMentionIds(args.targets, args.botQq);
   if (literalAt && !mentionIds.includes(literalAt)) {
@@ -234,6 +227,25 @@ export function resolveMemberIdentityQuery(query: MemberIdentityQuery, args: {
   // prevents stale aliases from identifying a member who has since left.
   if (args.members === undefined) {
     return result("unknown", sourceForAlias, aliases.length ? aliases : explicit, "directory_required", "", true, false);
+  }
+
+  // An alias conflict or duplicate is itself identity information. Validate
+  // every candidate against the freshly read roster (and privacy opt-out)
+  // before returning either clarification, including a real @ which conflicts
+  // with a saved alias.
+  const identityCandidates = [...new Set([...aliases, ...explicit])];
+  const currentMemberIds = new Set(members.map(member => String(member.user_id)));
+  if (identityCandidates.some(id => (group.memoryDisabledUserIds ?? []).includes(id))) {
+    return result("unknown", sourceForAlias, [], "privacy_opt_out", IDENTITY_PRIVACY_UNAVAILABLE);
+  }
+  if (identityCandidates.some(id => !currentMemberIds.has(id))) {
+    return result("unknown", sourceForAlias, [], "target_not_current_member", "这个成员不在当前群成员目录中，请使用真实 @ 重新确认。");
+  }
+  if (aliases.length > 1) {
+    return result("ambiguous", "saved_alias", aliases, "ambiguous_saved_alias", "这个称呼对应不止一位群友，你 @ 一下要问的那位？");
+  }
+  if (query.kind !== "self" && aliases.length && explicit.some(id => id !== aliases[0])) {
+    return result("conflict", sourceForAlias, aliases, "target_conflict", "你问的是这个外号对应的人，还是你 @ 或引用的那位？");
   }
 
   let ids: string[];

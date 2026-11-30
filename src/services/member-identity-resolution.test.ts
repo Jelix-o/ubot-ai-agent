@@ -114,6 +114,29 @@ test("real mentions, self, duplicates and privacy never guess or leak", () => {
   assert.equal(comparisonPrivacy.text, "暂时不能提供这位成员的身份资料。");
 });
 
+test("alias ambiguity and alias-plus-mention conflicts validate every candidate before clarifying", () => {
+  const duplicate = query("同名是谁", [], true)!;
+  const departed = resolveMemberIdentityQuery(duplicate, {
+    group, userId: "20001", targets: [], botQq: "12345", members: members.slice(0, 2),
+  });
+  assert.equal(departed.reason, "target_not_current_member");
+  assert.doesNotMatch(departed.text, /不止一位|同名|20003/u);
+
+  const privateDuplicate = resolveMemberIdentityQuery(duplicate, {
+    group: { ...group, memoryDisabledUserIds: ["20003"] }, userId: "20001", targets: [], botQq: "12345", members,
+  });
+  assert.equal(privateDuplicate.reason, "privacy_opt_out");
+  assert.equal(privateDuplicate.text, "暂时不能提供这位成员的身份资料。");
+  assert.deepEqual(privateDuplicate.targetIds, []);
+
+  const conflictingMention = resolveMemberIdentityQuery(query("成员乙是谁", mention, true)!, {
+    group: { ...group, memoryDisabledUserIds: ["20001"] }, userId: "20002", targets: mention, botQq: "12345", members,
+  });
+  assert.equal(conflictingMention.reason, "privacy_opt_out");
+  assert.equal(conflictingMention.text, "暂时不能提供这位成员的身份资料。");
+  assert.deepEqual(conflictingMention.targetIds, []);
+});
+
 test("directory refresh is bounded, propagates failure and ignores late completions", async () => {
   assert.deepEqual(await refreshIdentityDirectory(async () => members, 20), members);
   await assert.rejects(refreshIdentityDirectory(async () => { throw new Error("offline"); }, 20), /offline/);
