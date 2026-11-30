@@ -186,6 +186,19 @@ test("natural avatar editing is direct-mention only and keeps target resolution 
   });
 });
 
+test("natural avatar editing accepts only the supported self-reference variants", () => {
+  for (const selfTarget of ["自己", "自己的", "我的", "我自己", "我自己的", "我本人", "本人"]) {
+    assert.deepEqual(request(`${selfTarget}头像做个太空人`, {
+      hasTrustedBotMention: true,
+    }), {
+      kind: "avatar_edit",
+      request: { targetText: "我", action: "做个太空人", hasExplicitAvatarWord: true },
+      prompt: "做个太空人",
+    }, selfTarget);
+  }
+  assert.equal(request("成员甲头像做个太空人", { hasTrustedBotMention: true }), undefined);
+});
+
 test("model-selected actions materialize natural avatar wording from locally restored details", () => {
   const direct = {
     message: parsed("用我的头像做个太空人"),

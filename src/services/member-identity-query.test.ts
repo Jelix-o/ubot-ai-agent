@@ -40,6 +40,63 @@ test("deictic person questions are available to an established image anchor with
   }
 });
 
+test("a single real mention may use a narrowly defined spoken pronoun shell", () => {
+  const mention = [{ userId: "1418509802", names: [], source: "mention" as const }];
+  for (const [text, label] of [
+    ["然后再 @1418509802 问他是谁", "他"],
+    ["再 @1418509802 问一下她是哪位", "她"],
+    ["那就请 @1418509802 问这个人是谁", "这个人"],
+  ] as const) {
+    const query = parseMemberIdentityQuery(text, group, mention, "99")!;
+    assert.equal(query.label, label, text);
+    const answer = resolveMemberIdentityQuery(query, { group, userId: "100", targets: mention, botQq: "99", members });
+    assert.equal(answer.reason, "verified_member", text);
+    assert.deepEqual(answer.targetIds, ["1418509802"], text);
+  }
+
+  const conflictingMention = [{ userId: "429462108", names: [], source: "mention" as const }];
+  const alias = parseMemberIdentityQuery("@429462108 鸡哥是谁", group, conflictingMention, "99")!;
+  assert.equal(alias.label, "鸡哥", "a semantic alias must not become the mentioned person");
+  assert.equal(
+    resolveMemberIdentityQuery(alias, {
+      group,
+      userId: "100",
+      targets: conflictingMention,
+      botQq: "99",
+      members: [...members, { user_id: 429462108, card: "悠米" }],
+    }).reason,
+    "target_conflict",
+  );
+  const wrappedAlias = parseMemberIdentityQuery("然后再 @429462108 问鸡哥是谁", group, conflictingMention, "99")!;
+  assert.match(wrappedAlias.label, /鸡哥$/u, "the spoken shell must not erase a meaningful alias");
+  assert.notEqual(
+    resolveMemberIdentityQuery(wrappedAlias, {
+      group,
+      userId: "100",
+      targets: conflictingMention,
+      botQq: "99",
+      members: [...members, { user_id: 429462108, card: "悠米" }],
+    }).targetIds[0],
+    "429462108",
+    "a meaningful alias inside the shell must not silently become the @ target",
+  );
+
+  const multipleMentions = [
+    { userId: "1418509802", names: [], source: "mention" as const },
+    { userId: "429462108", names: [], source: "mention" as const },
+  ];
+  assert.notEqual(
+    parseMemberIdentityQuery("@1418509802 @429462108 然后再问他是谁", group, multipleMentions, "99")!.label,
+    "他",
+    "the shortcut must not choose among multiple real mentions",
+  );
+  assert.equal(
+    parseMemberIdentityQuery("然后再 @1418509802 问他是谁", group, [], "99"),
+    undefined,
+    "typed @ text without a platform mention must not authorize the shortcut",
+  );
+});
+
 test("identity checks require an exact saved anchor and compare exact QQ mappings", () => {
   assert.equal(parseIdentityCheck("苹果是不是水果", group, [], "99"), undefined);
   assert.equal(parseIdentityCheck("小鸡哥是不是成都林心如", group, [], "99"), undefined);

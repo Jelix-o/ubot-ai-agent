@@ -73,6 +73,14 @@ test("parses the avatar-edit form with optional command, 的 and 头像", () => 
     kind: "avatar_edit",
     request: { targetText: "我", action: "美化一下", hasExplicitAvatarWord: true },
   });
+  for (const selfTarget of ["自己", "自己的", "我的", "我自己", "我自己的", "我本人", "本人"]) {
+    for (const commandPrefix of ["", "#改图 "]) {
+      assert.deepEqual(parseAvatarEditRequest(`${commandPrefix}${selfTarget}头像美化一下`), {
+        kind: "avatar_edit",
+        request: { targetText: "我", action: "美化一下", hasExplicitAvatarWord: true },
+      }, `${commandPrefix}${selfTarget}`);
+    }
+  }
   assert.deepEqual(
     parseAvatarEditRequest("产品王头像美化一下"),
     { kind: "not_avatar_edit" },
@@ -97,6 +105,11 @@ test("resolves self, one verified @, QQ, every unique manual alias and exact mem
   assert.deepEqual(resolve(matchedRequest("让我头像去跳舞")), {
     ok: true, target: { userId: REQUESTER_QQ, source: "self" },
   });
+  for (const selfTarget of ["自己", "自己的", "我的", "我自己", "我自己的", "我本人", "本人"]) {
+    assert.deepEqual(resolve({ targetText: selfTarget, action: "跳舞", hasExplicitAvatarWord: true }), {
+      ok: true, target: { userId: REQUESTER_QQ, source: "self" },
+    }, selfTarget);
+  }
   assert.deepEqual(resolve(matchedRequest("让@40001头像去跳舞"), { verifiedMentionUserIds: ["40001"] }), {
     ok: true, target: { userId: "40001", source: "mention" },
   });

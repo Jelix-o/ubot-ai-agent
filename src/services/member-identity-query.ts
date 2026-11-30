@@ -46,6 +46,23 @@ const realMentionIds = (targets: AiInteractionTarget[], botQq: string) => [...ne
   .filter(target => target.source === "mention")
   .flatMap(target => target.userId && target.userId !== botQq ? [target.userId] : []))];
 
+// This is deliberately a complete sentence shell rather than a general
+// filler-removal rule.  It only covers forms such as "然后再 @成员 问他是谁";
+// a real alias after the @ must remain untouched so normal conflict handling
+// can still ask which person the sender meant.
+const spokenMentionPronounShell = /^(?:然后(?:再)?|再|那就)[，,：:\s]*(?:(?:请|麻烦你|帮我)[，,：:\s]*)?(?:问一下|问问|问)[，,：:\s]*(他|她|这位|这人|这个人|这位群友)$/u;
+
+function normalizeSingleMentionPronounShell(
+  raw: string,
+  targets: AiInteractionTarget[],
+  botQq: string,
+): string {
+  const memberMentions = targets.filter(target => target.source === "mention" && target.userId && target.userId !== botQq);
+  // Do not collapse a pronoun if a reply/second @ introduces another person.
+  if (memberMentions.length !== 1 || realTargetIds(targets, botQq).length !== 1) return raw;
+  return spokenMentionPronounShell.exec(raw.normalize("NFKC").trim())?.[1] ?? raw;
+}
+
 function normalizeDeicticImagePersonQuestion(text: string): string {
   return text.normalize("NFKC").trim()
     .replace(/^(?:(?:请问|请|麻烦(?:你)?|帮我|(?:你(?:帮我)?)?(?:看看|看下|看一下)|告诉我|说说|你知道)[，,：:\s]*)+/u, "")
@@ -140,7 +157,10 @@ export function parseMemberIdentityQuery(
   const mentioned = realMentionIds(targets, botQq);
   const parsed = identityLabel(text.replace(/@(\d+)\b/gu, (token, id: string) => explicit.includes(id) ? "" : token).trim());
   if (!parsed) return undefined;
-  const label = normalizeIdentityLookupLabel(parsed.label, {
+  const spokenLabel = parsed.kind === "who"
+    ? normalizeSingleMentionPronounShell(parsed.label, targets, botQq)
+    : parsed.label;
+  const label = normalizeIdentityLookupLabel(spokenLabel, {
     groupScoped: parsed.groupScoped,
     // A quoted/replied-to author remains useful for "他是谁", but it must
     // never authorize a typed QQ or bare platform-name directory lookup.

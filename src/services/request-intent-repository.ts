@@ -3,6 +3,8 @@ import type { SharedDb, IngressMessageRow } from "../shared/sqlite.js";
 import { REQUEST_ACTIONS, REQUEST_MISSING_FIELDS, requestMediaSourceRowIds, type RequestUnderstanding } from "./request-understanding.js";
 
 interface RouteRow { source_row_id: number; status: "classifying" | "classified" | "unavailable"; lease_token: string | null; lease_expires_at: number | null; result_json: string | null; error_code: string | null }
+const PENDING_REQUEST_TTL_MS = 120_000;
+
 export class RequestIntentRepository {
   constructor(private readonly shared: SharedDb) {}
   get(sourceRowId: number): { status: RouteRow["status"]; result?: RequestUnderstanding; errorCode?: string } | undefined {
@@ -124,8 +126,87 @@ export class RequestIntentRepository {
     const result = row && this.get(row.source_row_id)?.result;
     return row && result && !this.shared.isRetracted(groupId, (this.shared.db.prepare("SELECT msg_id FROM messages WHERE id=?").get(row.source_row_id) as { msg_id: string }).msg_id) ? { sourceRowId: row.source_row_id, result } : undefined;
   }
-  settle(groupId: string, userId: string, sourceRowId: number, waiting: boolean, now: number): void {
-    if (waiting) this.shared.db.prepare("INSERT INTO request_intent_pending(group_id,user_id,source_row_id,expires_at) VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO UPDATE SET source_row_id=excluded.source_row_id,expires_at=excluded.expires_at").run(groupId, userId, sourceRowId, now + 120000);
-    else this.shared.db.prepare("DELETE FROM request_intent_pending WHERE group_id=? AND user_id=?").run(groupId, userId);
+  settle(
+    groupId: string, userId: string, sourceRowId: number, waiting: boolean, createdAt: number,
+    imageWaitAt?: number,
+  ): boolean {
+    if (!waiting) {
+      this.shared.db.prepare("DELETE FROM request_intent_pending WHERE group_id=? AND user_id=? AND source_row_id<=?")
+        .run(groupId, userId, sourceRowId);
+      return true;
+    }
+    if (imageWaitAt !== undefined) {
+      // The clarification handler can finish after another worker consumed
+      // its image wait. Publish the request wait only while its image row is
+      // still the latest waiting turn, using the same deadline.
+      const result = this.shared.db.prepare(`INSERT INTO request_intent_pending(group_id,user_id,source_row_id,expires_at)
+        SELECT ?,?,latest_source_row_id,expires_at FROM image_pending_requests
+        WHERE latest_source_row_id=? AND status='waiting' AND expires_at>?
+        ON CONFLICT(group_id,user_id) DO UPDATE SET source_row_id=excluded.source_row_id,expires_at=excluded.expires_at
+        WHERE request_intent_pending.source_row_id<=excluded.source_row_id`).run(groupId, userId, sourceRowId, imageWaitAt);
+      return Number(result.changes) === 1;
+    }
+    const result = this.shared.db.prepare(`INSERT INTO request_intent_pending(group_id,user_id,source_row_id,expires_at)
+      VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO UPDATE SET source_row_id=excluded.source_row_id,expires_at=excluded.expires_at
+      WHERE request_intent_pending.source_row_id<=excluded.source_row_id`).run(groupId, userId, sourceRowId, createdAt + PENDING_REQUEST_TTL_MS);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Removes a live wait only when it still belongs to the exact source that
+   * supplied a deterministic image continuation.  A broad group/user delete
+   * could otherwise erase a newer request which arrived while this message was
+   * being classified.
+   */
+  clearPendingIfSource(groupId: string, userId: string, expectedSourceRowId: number, now = Date.now()): boolean {
+    const result = this.shared.db.prepare(`DELETE FROM request_intent_pending
+      WHERE group_id=? AND user_id=? AND source_row_id=? AND expires_at>?`).run(
+      groupId,
+      userId,
+      expectedSourceRowId,
+      now,
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Moves a still-live pending request to a host-resolved successor.  This is
+   * used when a deterministic avatar-target reply solved one missing field but
+   * left another one (for example, the edit instruction).  The caller runs it
+   * inside the image-route transaction, so the image wait and request wait
+   * cannot diverge after a crash or a competing message.
+   */
+  advancePendingIfSource(input: {
+    groupId: string;
+    userId: string;
+    expectedSourceRowId: number;
+    successorSourceRowId: number;
+    result: RequestUnderstanding;
+    now: number;
+    expiresAt: number;
+  }): boolean {
+    const existing = this.shared.db.prepare("SELECT 1 FROM request_intent_routes WHERE source_row_id=?")
+      .get(input.successorSourceRowId);
+    if (existing) return false;
+    const moved = this.shared.db.prepare(`UPDATE request_intent_pending
+      SET source_row_id=?, expires_at=?
+      WHERE group_id=? AND user_id=? AND source_row_id=? AND expires_at>?`).run(
+      input.successorSourceRowId,
+      input.expiresAt,
+      input.groupId,
+      input.userId,
+      input.expectedSourceRowId,
+      input.now,
+    );
+    if (Number(moved.changes) !== 1) return false;
+    this.shared.db.prepare(`INSERT INTO request_intent_routes
+      (source_row_id,status,lease_token,lease_expires_at,result_json,error_code,execution_status,created_at,updated_at)
+      VALUES(?,'classified',NULL,NULL,?,NULL,'pending',?,?)`).run(
+      input.successorSourceRowId,
+      JSON.stringify(input.result),
+      input.now,
+      input.now,
+    );
+    return true;
   }
 }

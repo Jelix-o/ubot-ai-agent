@@ -496,6 +496,42 @@ test("ordinary outbox messages retain their existing retry behavior", (t) => {
   assert.equal(db.claimOutbox(1, Date.now() + 60_000)[0]?.id, id);
 });
 
+test("an explicitly rejected scheduled notice is terminal while a chat message keeps its retry policy", (t) => {
+  const { dbPath, dir } = tempDbPath();
+  const db = new SharedDb(dbPath);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const scheduledId = db.enqueueOutbox(
+    "group-scheduled",
+    null,
+    "scheduled notice",
+    "text",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "scheduled",
+  );
+  const scheduled = db.claimOutbox(1, 2_000)[0]!;
+  const rejected = new NapCatActionRejectedError("platform rejected", "send_group_msg", 1200);
+  assert.equal(markOutboxDeliveryFailed(db, scheduled, rejected), "terminal");
+  const stored = db.db.prepare("SELECT status, attempts, retry_after FROM outbox WHERE id = ?").get(scheduledId) as {
+    status: string;
+    attempts: number;
+    retry_after: number | null;
+  };
+  assert.deepEqual({ ...stored }, { status: "failed", attempts: 1, retry_after: null });
+  assert.equal(db.claimOutbox(1, Date.now() + 60_000).length, 0);
+
+  const chatId = db.enqueueOutbox("group-chat", null, "chat notice", "text");
+  const chat = db.claimOutbox(1, Date.now() + 61_000)[0]!;
+  assert.equal(markOutboxDeliveryFailed(db, chat, rejected), "retryable");
+  assert.equal(db.claimOutbox(1, Date.now() + 120_000)[0]?.id, chatId);
+});
+
 test("generated image delivery rejects paths outside the managed directory", async (t) => {
   const { dbPath, dir } = tempDbPath();
   const db = new SharedDb(dbPath);

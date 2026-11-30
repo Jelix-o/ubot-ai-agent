@@ -9,7 +9,7 @@ import type { MessageImageInput } from "./types.js";
 
 const READ_API_TOKEN = "test-ingress-read-token";
 
-async function startReadApi(t: test.TestContext): Promise<{ baseUrl: string; rawServer: Server }> {
+async function startReadApi(t: test.TestContext, retries = 4): Promise<{ baseUrl: string; rawServer: Server; health: Response }> {
   const api = new IngressReadApi({
     async getHealthStatus() {
       return { ok: true, detail: "healthy" };
@@ -24,8 +24,20 @@ async function startReadApi(t: test.TestContext): Promise<{ baseUrl: string; raw
   const rawServer = (api as unknown as { server: Server }).server;
   await api.start();
   const address = rawServer.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  let health: Response;
+  try {
+    health = await fetch(`${baseUrl}/read/health`);
+  } catch (error) {
+    await api.close();
+    // The OS can assign an ephemeral port that Fetch rejects before sending.
+    if (retries > 0 && error instanceof TypeError && error.cause instanceof Error && error.cause.message === "bad port") {
+      return startReadApi(t, retries - 1);
+    }
+    throw error;
+  }
   t.after(() => api.close());
-  return { baseUrl: `http://127.0.0.1:${address.port}`, rawServer };
+  return { baseUrl, rawServer, health };
 }
 
 test("strict group-member reads preserve an unavailable ingress error for the admin", async () => {
@@ -64,11 +76,10 @@ test("strict group-member reads return a real member list", async () => {
 });
 
 test("localhost ingress read API keeps health open but protects reads and limits request bodies", async (t) => {
-  const { baseUrl, rawServer } = await startReadApi(t);
+  const { baseUrl, rawServer, health } = await startReadApi(t);
   assert.equal(rawServer.headersTimeout, 10_000);
   assert.equal(rawServer.requestTimeout, 15_000);
 
-  const health = await fetch(`${baseUrl}/read/health`);
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true, detail: "healthy" });
 

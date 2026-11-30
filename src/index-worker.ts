@@ -1,6 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
+import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
 import { V3StateRepository } from "./services/v3-state-repository.js";
@@ -272,6 +273,15 @@ export class WorkerApp {
         if (previewRequest) {
           this.requestFeedback.track(message.id, "task");
           return `${message.group_id}:html-preview`;
+        }
+        // A verified target-only answer belongs immediately behind the
+        // original member's image task.  Letting it enter the staging intent
+        // queue would allow it to complete the image wait while the original
+        // image handler is still about to publish its request-intent wait.
+        // The host-only grammar is deliberately narrow and has already
+        // established the same-group, same-user pending request.
+        if (this.pendingAvatarTargetSupplement(message as IngressMessageRow)) {
+          return `${message.group_id}:image:${message.user_id}`;
         }
         if (await this.canUnderstandRequest(message as IngressMessageRow)) {
           this.requestFeedback.track(message.id, "task");
@@ -701,7 +711,9 @@ export class WorkerApp {
     // route sees this deterministic, same-member continuation.
     if (this.pendingAvatarTargetSupplement(message)) return false;
     // Old durable decisions remain authoritative across the upgrade.
-    if (this.imageIntentRoutes.getBySourceRow(message.id) && !this.requestIntents.get(message.id)) return false;
+    const imageRoute = this.imageIntentRoutes.getBySourceRow(message.id);
+    if (imageRoute && (!this.requestIntents.get(message.id) ||
+      (imageRoute.modelId === "host" && imageRoute.action === "avatar_edit" && imageRoute.materialization?.pendingSourceRowId !== undefined))) return false;
     const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
     const realAt = segments?.some(segment => typeof segment !== "string" && segment.type === "at" && String(segment.data?.qq) === this.options.botApp.getBotQq());
     const reply = segments?.some(segment => typeof segment !== "string" && segment.type === "reply" && String(segment.data?.id) === message.reply_to);
@@ -915,6 +927,7 @@ export class WorkerApp {
       } else if (imageAction) {
         const natural = await this.getNaturalImageRoute(message, { understanding });
         if (!natural || natural.kind === "chat") {
+          waiting = false;
           await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), "图片能力当前不可用或未开启，这次没有生成图片。");
         } else if (natural.kind === "pending") throw new ImageIntentRoutePendingError();
         else {
@@ -940,8 +953,10 @@ export class WorkerApp {
       }
       });
       const previousPending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
-      if (previousPending && previousPending.sourceRowId !== message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
-      this.requestIntents.settle(message.group_id, message.user_id, message.id, waiting, message.created_at);
+      waiting = this.requestIntents.settle(
+        message.group_id, message.user_id, message.id, waiting, message.created_at, imageAction ? Date.now() : undefined,
+      ) && waiting;
+      if (previousPending && previousPending.sourceRowId < message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
       if (!waiting) this.requestIntents.consume(message.id, understanding.sourceRowIds);
       this.requestFeedback.finish(message.id);
       if (waiting) this.requestFeedback.wait(message.id);
@@ -1009,8 +1024,12 @@ export class WorkerApp {
       message.group_id,
       message.reply_to,
     );
+    const imageWait = hostPendingAvatarTarget?.pending ?? this.imagePendingRequests.get(message.id);
+    const requestWait = options.understanding?.continuesPending
+      ? this.requestIntents.pending(message.group_id, message.user_id, Date.now())
+      : undefined;
     const hasPendingAuthorization = Boolean(hostPendingAvatarTarget || persisted?.materialization?.pendingSourceRowId !== undefined ||
-      (options.understanding?.continuesPending && this.requestIntents.pending(message.group_id, message.user_id, (message as IngressMessageRow).created_at) && this.imagePendingRequests.get(message.id)));
+      (imageWait && requestWait?.sourceRowId === imageWait.latestSourceRowId));
     if (!hasTrustedBotMention && !replyIsGeneratedImage && !hasPendingAuthorization) return undefined;
 
     const routingEnabled = this.options.botApp.isNaturalImageRoutingEnabled
@@ -1030,7 +1049,7 @@ export class WorkerApp {
       return { ...base, kind: "chat" };
     }
     const router = this.options.imageIntentRouter;
-    if (!router && !options.understanding) {
+    if (!router && !options.understanding && !hostPendingAvatarTarget && !persisted) {
       // Natural requests only enter through the intent model. The legacy
       // parser remains available for explicit image commands inside BotApp.
       return { ...base, kind: "chat" };
@@ -1044,7 +1063,7 @@ export class WorkerApp {
     // A missing or disabled router is a terminal, per-message ordinary-chat
     // decision. Persisting it stops key selection and retries from repeatedly
     // probing settings or falling back to the legacy keyword parser.
-    if (!persisted && !options.understanding && !await router!.isConfigured()) {
+    if (!persisted && !options.understanding && !hostPendingAvatarTarget && !await router!.isConfigured()) {
       const unavailable = this.imageIntentRoutes.recordUnavailable({
         sourceRowId: message.id,
         errorCode: "model_not_configured",
@@ -1077,7 +1096,7 @@ export class WorkerApp {
       return { ...base, kind: "pending" };
     }
 
-    const pending = hostPendingAvatarTarget?.pending ?? (hasTrustedBotMention || hasPendingAuthorization ? this.imagePendingRequests.get(message.id) : undefined);
+    const pending = hasTrustedBotMention || hasPendingAuthorization ? imageWait : undefined;
     const previous = hostPendingAvatarTarget?.previous ?? (pending ? this.imageIntentRoutes.getBySourceRow(pending.latestSourceRowId) : undefined);
     const previousSources = previous?.materialization?.sourceRowIds ?? (pending ? [pending.latestSourceRowId] : []);
     const pendingEvents = previousSources.map(id => this.imageSourceEvent(id, base)).filter(event => event !== undefined);
@@ -1142,6 +1161,16 @@ export class WorkerApp {
         );
         if (!materialization.target) materialization.missingFields = [...new Set([...materialization.missingFields, "target" as const])];
       }
+      if (classified.action === "avatar_edit" && !materialization.target) {
+        const display = imageIntentText(canonicalSegments, this.options.botApp.getBotQq(), message.id);
+        const mentions = [...display.targets.keys()].filter(token => token.startsWith("[MEMBER_MENTION_"));
+        // The current message can fill the missing field only when it
+        // explicitly attaches exactly one structured member @ to "头像".
+        if (mentions.length === 1) {
+          materialization.target = this.findAvatarTargetSpan([message.id], mentions[0]!, base);
+          if (materialization.target) materialization.missingFields = materialization.missingFields.filter(field => field !== "target");
+        }
+      }
       let action = staleContinuation ? "chat" as const : classified.action;
       const assembled = this.assembleImageIntent(materialization, base);
       const request = isImage && !staleContinuation && assembled
@@ -1163,12 +1192,64 @@ export class WorkerApp {
             if (request.reason === "missing_prompt" || request.reason === "missing_edit_instruction") materialization.missingFields = [...new Set([...materialization.missingFields, "instruction" as const])];
           }
           const outcome = request.kind === "clarification" ? "waiting" : "completed";
-          if (!this.imagePendingRequests.settle({
+          const settled = this.imagePendingRequests.settle({
             sourceRowId: message.id,
             outcome,
             continuation,
             now,
-          })) action = "chat";
+          });
+          if (!settled) action = "chat";
+          // A short, host-validated target reply bypasses the request
+          // understanding model. Keep its parallel pending ledger in lockstep
+          // with the image ledger so a completed target cannot be carried into
+          // the next ordinary message as a stale "missing target" request.
+          else if (hostPendingAvatarTarget && continuation) {
+            const expectedSourceRowId = continuation.latestSourceRowId;
+            const pendingRequest = this.requestIntents.pending(
+              message.group_id,
+              message.user_id,
+              now,
+            );
+            // Natural-image-only flows do not have a request-intent wait.
+            // They must still retain their image wait when the target filled
+            // in here leaves another required field (such as instruction).
+            if (pendingRequest?.sourceRowId === expectedSourceRowId && outcome === "completed") {
+              if (!this.requestIntents.clearPendingIfSource(
+                message.group_id,
+                message.user_id,
+                expectedSourceRowId,
+                now,
+              )) throw new ImageIntentRouteLeaseLostError();
+            } else if (pendingRequest?.sourceRowId === expectedSourceRowId) {
+              const advanced = this.requestIntents.advancePendingIfSource({
+                groupId: message.group_id,
+                userId: message.user_id,
+                expectedSourceRowId,
+                successorSourceRowId: message.id,
+                result: {
+                  action: "avatar_edit",
+                  relation: "supplement",
+                  sourceRowIds: materialization.sourceRowIds,
+                  missingFields: materialization.missingFields,
+                  continuesPending: true,
+                  modelId: "host",
+                  model: "host",
+                },
+                now,
+                expiresAt: continuation.expiresAt,
+              });
+              // Both ledgers are written in this transaction.  A stale
+              // compare-and-set must roll back the image transition too.
+              if (!advanced) throw new ImageIntentRouteLeaseLostError();
+            }
+            if (pendingRequest?.sourceRowId === expectedSourceRowId) this.requestFeedback.settleWaiting(expectedSourceRowId);
+          } else if (options.understanding && outcome === "waiting") {
+            const previousWait = this.requestIntents.pending(message.group_id, message.user_id, now);
+            const published = this.requestIntents.settle(message.group_id, message.user_id, message.id, true, now, now);
+            if (published && previousWait && previousWait.sourceRowId < message.id) {
+              this.requestFeedback.settleWaiting(previousWait.sourceRowId);
+            }
+          }
         }
         const completed = this.imageIntentRoutes.complete({
           sourceRowId: message.id, leaseToken: claim.leaseToken, action,
@@ -1944,7 +2025,7 @@ function isSafeAvatarTargetExcerpt(
   if (!hasTargetLead) return false;
   if (/^\s*(?:的\s*)?头像/u.test(after)) return true;
   // A pending avatar request that specifically lacks a target may be
-  // completed by a concise reply such as "我", "我的", or a real @member.
+  // completed by a concise self phrase or a real @member.
   // This exception is limited to that current follow-up source; old message
   // fragments cannot become a target merely because a later turn is pending.
   return allowStandaloneTarget && /^\s*(?:的\s*)?(?:[，。！!？?、:：]|$)/u.test(after);
@@ -1999,7 +2080,10 @@ function standaloneAvatarTargetExcerpt(
   const display = imageIntentText(segments, botQq, sourceRowId);
   const plainText = text.join("");
   if (memberMentions === 1) {
-    if (!/^[\s，。！!？?、:：；;]*$/u.test(plainText)) return undefined;
+    // Accept only the noun phrase users commonly echo from the clarification;
+    // any descriptive prose remains a new request rather than inheriting an
+    // old avatar action.
+    if (!/^\s*(?:的\s*(?:头像)?)?\s*[，。！!？?、:：；;]*$/u.test(plainText)) return undefined;
     const markers = [...display.targets.keys()].filter((token) =>
       /^\[MEMBER_MENTION_(?:S\d+_)?\d+\]$/u.test(token),
     );
@@ -2008,12 +2092,15 @@ function standaloneAvatarTargetExcerpt(
   if (memberMentions !== 0) return undefined;
 
   const candidate = plainText.normalize("NFKC").trim().replace(/[，。！!？?、:：；;]+$/u, "").trim();
-  if (!/^(?:我|我的|我自己|我本人|本人|自己)$/u.test(candidate)) return undefined;
+  // Preserve a closed, no-prose grammar while recognizing the exact self
+  // wording used by the clarification, including "自己的头像".
+  const selfTarget = /^(我自己的|我自己|我本人|我的|自己的|自己|本人|我)(?:的?头像)?$/u.exec(candidate)?.[1];
+  if (!selfTarget || !isSelfAvatarTargetText(selfTarget)) return undefined;
   // Prevent text such as "我 自己" or a prefixed phrase from becoming a
   // target under a loose normalization rule.
   if (candidate.replace(/\s+/gu, "") !== candidate) return undefined;
-  const start = display.text.indexOf(candidate);
-  return start >= 0 && display.text.indexOf(candidate, start + candidate.length) < 0 ? candidate : undefined;
+  const start = display.text.indexOf(selfTarget);
+  return start >= 0 && display.text.indexOf(selfTarget, start + selfTarget.length) < 0 ? selfTarget : undefined;
 }
 
 function participationDecisionFromRow(row: {

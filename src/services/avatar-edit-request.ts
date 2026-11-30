@@ -11,6 +11,29 @@ export interface AvatarEditRequest {
   hasExplicitAvatarWord: boolean;
 }
 
+// These phrases are intentionally a closed set.  They all refer to the
+// requester and never turn a display name or a typed @ into a self target.
+const SELF_AVATAR_TARGET_TEXTS = new Set([
+  "我",
+  "自己",
+  "自己的",
+  "我的",
+  "我自己",
+  "我自己的",
+  "我本人",
+  "本人",
+]);
+const SELF_AVATAR_TARGET_LEAD = /^(?:我自己|我本人|自己|本人|我)\s*(?:的\s*)?头像/u;
+
+export function isSelfAvatarTargetText(value: string): boolean {
+  return SELF_AVATAR_TARGET_TEXTS.has(value.trim());
+}
+
+/** Matches only an unambiguous self-avatar noun phrase at the start of text. */
+export function hasSelfAvatarTargetLead(value: string): boolean {
+  return SELF_AVATAR_TARGET_LEAD.test(value.trim());
+}
+
 export type AvatarEditRequestParseResult =
   | { kind: "not_avatar_edit" }
   | { kind: "invalid_avatar_edit"; code: "target_missing" | "action_missing" }
@@ -65,7 +88,8 @@ export function parseAvatarEditRequest(input: string): AvatarEditRequestParseRes
   const body = prefix ? text.slice(prefix.length).trim() : text;
   const explicitAvatar = /^([\s\S]*?)(?:\s*的)?\s*头像\s*(?:去\s*)?([\s\S]*)$/u.exec(body);
   if (explicitAvatar) {
-    const targetText = explicitAvatar[1]!.replace(/的\s*$/u, "").trim();
+    const rawTargetText = explicitAvatar[1]!.replace(/的\s*$/u, "").trim();
+    const targetText = canonicalAvatarTargetText(rawTargetText);
     const action = explicitAvatar[2]!.trim();
     if (!targetText) {
       return { kind: "invalid_avatar_edit", code: "target_missing" };
@@ -82,7 +106,7 @@ export function parseAvatarEditRequest(input: string): AvatarEditRequestParseRes
     // The no-prefix shorthand is deliberately self-only.  A bare
     // "成员甲头像…" in ordinary chat must not acquire another member as an
     // avatar-edit target; other targets require 让 / 将 / 把.
-    if (!prefix && targetText !== "我") {
+    if (!prefix && !isSelfAvatarTargetText(targetText)) {
       return { kind: "not_avatar_edit" };
     }
     return {
@@ -105,7 +129,7 @@ export function parseAvatarEditRequest(input: string): AvatarEditRequestParseRes
 
   const action = body.slice(actionIndex + "去".length).trim();
   let targetText = body.slice(0, actionIndex).trim();
-  targetText = targetText.replace(/的\s*$/u, "").trim();
+  targetText = canonicalAvatarTargetText(targetText.replace(/的\s*$/u, "").trim());
 
   if (!targetText) {
     return { kind: "invalid_avatar_edit", code: "target_missing" };
@@ -137,7 +161,7 @@ export function resolveAvatarEditTarget(
   }
 
   const candidate = input.request.targetText.trim();
-  if (candidate === "我") {
+  if (isSelfAvatarTargetText(candidate)) {
     if (mentionUserIds.length > 0) {
       return { ok: false, code: "unexpected_mention" };
     }
@@ -285,6 +309,10 @@ function stripLeadingEditCommand(value: string): string {
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/gu, " ").trim();
+}
+
+function canonicalAvatarTargetText(value: string): string {
+  return isSelfAvatarTargetText(value) ? "我" : value;
 }
 
 function normalizeName(value: string): string {

@@ -15,6 +15,8 @@ import { openSharedDb } from "./shared/sqlite.js";
 import { parseNaturalImageRequestForIntent } from "./services/natural-image-request.js";
 import { ImageIntentRouteRepository } from "./services/image-intent-route-repository.js";
 import { resolveAvatarEditTarget } from "./services/avatar-edit-request.js";
+import { RequestIntentRepository } from "./services/request-intent-repository.js";
+import type { RequestUnderstandingRouter } from "./services/request-understanding.js";
 import { parseGroupMessage } from "./utils/message-parser.js";
 import type { NapcatGroupMessageEvent } from "./types.js";
 
@@ -139,25 +141,32 @@ test("Worker classifies a trusted mention once and passes only the locally mater
   });
 });
 
-test("Worker materializes a verified member avatar after a conjunction before 的头像", async t => {
+test("Worker recovers a verified member avatar after a conjunction when the request router omits it", async t => {
   const fixture = createFixture("worker-avatar-conjunction-");
   t.after(() => fixture.dispose());
   const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
   const bot = createChatBot({ handled });
-  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
-    message: parseGroupMessage(event.message, BOT_QQ), ...facts,
-    // Match BotApplication's display-safe prompt reconstruction: a structured
-    // member mention never exposes the account identifier to image prompting.
-    promptText: "把这张图和 一位群成员 的头像结合一下生成一个头像",
-    hasTrustedReply: facts.hasTrustedReply === true,
-    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
-  }, action, details);
+  let referenceCount = 0;
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => {
+    const message = parseGroupMessage(event.message, BOT_QQ);
+    referenceCount = message.images.length;
+    return parseNaturalImageRequestForIntent({
+      message, ...facts,
+      // Match BotApplication's display-safe prompt reconstruction.
+      promptText: "把这张图和 一位群成员 的头像结合一下生成一个头像",
+      hasTrustedReply: facts.hasTrustedReply === true,
+      replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+    }, action, details);
+  };
   const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify() { assert.fail("the unified route must not call the image classifier"); },
+  }, undefined, undefined, {
     async isConfigured() { return true; },
     async classify(input) {
       const marker = input.sanitizedText.match(/\[MEMBER_MENTION_[^\]]+\]/u)?.[0];
       assert.ok(marker, "the real member @ must stay opaque to the classifier");
-      return { action: "avatar_edit", avatarTarget: marker, missingFields: [], modelId: "intent", model: "intent" };
+      return { action: "avatar_edit", relation: "new", sourceRowIds: [input.sourceRowId], missingFields: ["target"], modelId: "intent", model: "intent" };
     },
   });
   fixture.setWorker(worker);
@@ -181,6 +190,7 @@ test("Worker materializes a verified member avatar after a conjunction before �
   };
   assert.equal(request.kind, "avatar_edit");
   assert.equal(request.request?.targetText, `@${TARGET_QQ}`);
+  assert.equal(referenceCount, 1);
   assert.doesNotMatch(request.prompt ?? "", new RegExp(TARGET_QQ, "u"));
   assert.doesNotMatch(request.prompt ?? "", /一位群成员/u);
 });
@@ -904,6 +914,93 @@ test("a bare real target-only mention completes a missing avatar target without 
   assert.equal(botAndTarget.request.targetText, `@${TARGET_QQ}`);
 });
 
+test("target-only avatar recovery accepts the clarification's concise self and member-avatar nouns", async t => {
+  const fixture = createFixture("pending-avatar-natural-target-nouns-");
+  t.after(() => fixture.dispose());
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  const bot = createChatBot({ handled });
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ), ...facts,
+    hasTrustedReply: facts.hasTrustedReply === true, replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify(input) {
+      assert.equal(input.pending, undefined, "target-only recovery must not invoke the image classifier");
+      return { action: "avatar_edit", missingFields: ["target"], modelId: "intent", model: "intent" };
+    },
+  });
+  fixture.setWorker(worker);
+  worker.start();
+
+  fixture.insert({ msgId: "missing-self", text: "把头像做成太空人", canonicalSegmentsJson: botMentionSegments("把头像做成太空人") });
+  await waitFor(() => handled.length === 1);
+  fixture.insert({
+    msgId: "self-avatar-noun",
+    text: "自己的头像",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "自己的头像" }]),
+  });
+  await waitFor(() => handled.length === 2);
+  const selfRequest = handled[1]?.options?.naturalImageRequest as { kind: string; request: { targetText: string } };
+  assert.equal(selfRequest.kind, "avatar_edit");
+  assert.equal(selfRequest.request.targetText, "我");
+
+  fixture.insert({ msgId: "missing-member", text: "把头像做成飞行员", canonicalSegmentsJson: botMentionSegments("把头像做成飞行员") });
+  await waitFor(() => handled.length === 3);
+  fixture.insert({
+    msgId: "member-avatar-noun",
+    text: `@${TARGET_QQ}的头像`,
+    canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }, { type: "text", text: "的头像" }]),
+  });
+  await waitFor(() => handled.length === 4);
+  const memberRequest = handled[3]?.options?.naturalImageRequest as { kind: string; request: { targetText: string } };
+  assert.equal(memberRequest.kind, "avatar_edit");
+  assert.equal(memberRequest.request.targetText, `@${TARGET_QQ}`);
+});
+
+test("a target-only supplement keeps the image-only wait when the instruction is still missing", async t => {
+  const fixture = createFixture("pending-avatar-image-only-instruction-");
+  t.after(() => fixture.dispose());
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  const bot = createChatBot({ handled });
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ),
+    ...facts,
+    hasTrustedReply: facts.hasTrustedReply === true,
+    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify(input) {
+      assert.equal(input.pending, undefined, "the host target supplement must not call the image classifier");
+      return { action: "avatar_edit", missingFields: ["target", "instruction"], modelId: "intent", model: "intent" };
+    },
+  });
+  fixture.setWorker(worker);
+  const first = fixture.insert({
+    msgId: "missing-target-and-instruction",
+    text: "把头像",
+    canonicalSegmentsJson: botMentionSegments("把头像"),
+  });
+  worker.start();
+  await waitFor(() => handled.length === 1);
+  fixture.insert({
+    msgId: "target-without-instruction",
+    text: "自己的",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "自己的" }]),
+  });
+  await waitFor(() => handled.length === 2);
+  assert.deepEqual(handled[1]?.options?.naturalImageRequest, {
+    kind: "clarification",
+    reason: "missing_edit_instruction",
+  });
+  const pending = fixture.db.db.prepare(
+    "SELECT latest_source_row_id, status FROM image_pending_requests WHERE source_row_id = ?",
+  ).get(first) as { latest_source_row_id: number; status: string } | undefined;
+  assert.equal(pending?.status, "waiting");
+  assert.equal(readRoute(fixture.db, pending!.latest_source_row_id).action, "avatar_edit");
+});
+
 test("target-only avatar recovery rejects foreign, expired, multiple, and prose-bearing supplements", async t => {
   const fixture = createFixture("pending-avatar-target-rejection-");
   t.after(() => fixture.dispose());
@@ -961,6 +1058,156 @@ test("target-only avatar recovery rejects foreign, expired, multiple, and prose-
   assert.equal(classifierCalls, 1);
 });
 
+test("a target arriving during the clarification runs once and leaves no stale request wait", async t => {
+  const fixture = createFixture("pending-avatar-request-intent-clear-");
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  const requestInputs: Array<{ pendingRequest?: { missingFields: string[] } }> = [];
+  const bot = createChatBot({ handled });
+  const clarificationMessageId = "8651";
+  const targetMessageId = "8652";
+  let finishClarification!: () => void;
+  const clarificationGate = new Promise<void>(resolve => { finishClarification = resolve; });
+  t.after(async () => {
+    finishClarification();
+    await fixture.dispose();
+  });
+  const handle = bot.handleGroupMessage.bind(bot);
+  bot.handleGroupMessage = async (event, ...args) => {
+    await handle(event, ...args);
+    if (String(event.message_id) === clarificationMessageId) await clarificationGate;
+  };
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ),
+    ...facts,
+    hasTrustedReply: facts.hasTrustedReply === true,
+    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const requestUnderstandingRouter: RequestUnderstandingRouter = {
+    async isConfigured() { return true; },
+    async classify(input) {
+      requestInputs.push(input);
+      return {
+        action: "avatar_edit",
+        relation: "new",
+        sourceRowIds: [input.sourceRowId],
+        missingFields: ["target"],
+        modelId: "request-intent",
+        model: "request-intent",
+      };
+    },
+  };
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify() { assert.fail("the host target continuation must avoid the image classifier"); },
+  }, undefined, undefined, requestUnderstandingRouter);
+  fixture.setWorker(worker);
+  const initial = fixture.insert({
+    msgId: clarificationMessageId,
+    text: "把头像做成太空人",
+    canonicalSegmentsJson: botMentionSegments("把头像做成太空人"),
+  });
+  worker.start();
+  await waitFor(() => handled.length === 1);
+  const requestIntents = new RequestIntentRepository(fixture.db);
+  assert.equal(requestIntents.pending(GROUP_ID, "20001", Date.now())?.sourceRowId, initial);
+
+  const target = fixture.insert({
+    msgId: targetMessageId,
+    text: `@${TARGET_QQ}`,
+    canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }]),
+  });
+  const independent = fixture.insert({
+    msgId: "independent-while-clarifying",
+    groupId: "67891",
+    text: "群里闲聊",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "群里闲聊" }]),
+  });
+  try {
+    await waitFor(() => fixture.db.isConsumerMessageCompleted(fixture.consumerKey, independent));
+    assert.equal(fixture.db.isConsumerMessageCompleted(fixture.consumerKey, initial), false);
+    assert.equal(fixture.db.db.prepare("SELECT 1 FROM image_intent_routes WHERE source_row_id=?").get(target), undefined);
+  } finally {
+    finishClarification();
+  }
+  await waitFor(() => Number(fixture.db.db.prepare("SELECT watermark_id FROM consumers WHERE key = ?").get(fixture.consumerKey)?.watermark_id) >= target);
+  const targetReplies = handled.filter(item => item.messageId === targetMessageId);
+  assert.equal(targetReplies.length, 1);
+  assert.equal(asRecord(targetReplies[0]?.options?.naturalImageRequest)?.kind, "avatar_edit");
+  assert.equal(requestIntents.pending(GROUP_ID, "20001", Date.now()), undefined);
+
+  const ordinary = fixture.insert({
+    msgId: "ordinary-after-target",
+    text: "随便聊聊",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "随便聊聊" }]),
+  });
+  await waitFor(() => Number(fixture.db.db.prepare("SELECT watermark_id FROM consumers WHERE key = ?").get(fixture.consumerKey)?.watermark_id) >= ordinary);
+  assert.equal(requestInputs.length, 1, "a completed target must not revive the old request understanding wait");
+});
+
+test("host avatar-target completion advances a remaining instruction wait", async t => {
+  const fixture = createFixture("pending-avatar-request-intent-advance-");
+  t.after(() => fixture.dispose());
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  const requestInputs: Array<{ pendingRequest?: { missingFields: string[] } }> = [];
+  const bot = createChatBot({ handled });
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ),
+    ...facts,
+    hasTrustedReply: facts.hasTrustedReply === true,
+    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const requestUnderstandingRouter: RequestUnderstandingRouter = {
+    async isConfigured() { return true; },
+    async classify(input) {
+      requestInputs.push(input);
+      const pending = input.pendingRequest;
+      return {
+        action: "avatar_edit",
+        relation: pending ? "supplement" : "new",
+        sourceRowIds: pending ? [...pending.sourceRowIds, input.sourceRowId] : [input.sourceRowId],
+        missingFields: pending ? [] : ["target", "instruction"],
+        ...(pending ? { continuesPending: true } : {}),
+        modelId: "request-intent",
+        model: "request-intent",
+      };
+    },
+  };
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify() { assert.fail("the host target continuation must not invoke the image classifier"); },
+  }, undefined, undefined, requestUnderstandingRouter);
+  fixture.setWorker(worker);
+  const initial = fixture.insert({
+    msgId: "request-intent-missing-target-and-instruction",
+    text: "把头像做成太空人",
+    canonicalSegmentsJson: botMentionSegments("把头像做成太空人"),
+  });
+  worker.start();
+  await waitFor(() => handled.length === 1);
+  const requestIntents = new RequestIntentRepository(fixture.db);
+  assert.equal(requestIntents.pending(GROUP_ID, "20001", Date.now())?.sourceRowId, initial);
+
+  const target = fixture.insert({
+    msgId: "request-intent-self-target",
+    text: "自己的",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "自己的" }]),
+  });
+  await waitFor(() => handled.length === 2);
+  const advanced = requestIntents.pending(GROUP_ID, "20001", Date.now());
+  assert.equal(advanced?.sourceRowId, target);
+  assert.deepEqual(advanced?.result.missingFields, ["instruction"]);
+
+  fixture.insert({
+    msgId: "request-intent-instruction",
+    text: "戴一顶帽子",
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "戴一顶帽子" }]),
+  });
+  await waitFor(() => handled.length === 3);
+  assert.equal(requestInputs.length, 2);
+  assert.deepEqual(requestInputs[1]?.pendingRequest?.missingFields, ["instruction"]);
+  assert.equal(requestIntents.pending(GROUP_ID, "20001", Date.now()), undefined);
+});
+
 test("image permission preflight prevents classifier and legacy rule fallback", async t => {
   const fixture = createFixture("intent-denied-");
   t.after(() => fixture.dispose());
@@ -982,6 +1229,7 @@ function createFixture(prefix: string): {
     imageIntentRouter: ImageIntentRouter,
     consumerKeyOverride?: string,
     imageIntentRouteLeaseMs?: number,
+    requestUnderstandingRouter?: RequestUnderstandingRouter,
   ) => WorkerApp;
   dispose: () => Promise<void>;
   insert: (input: {
@@ -1002,7 +1250,7 @@ function createFixture(prefix: string): {
   return {
     db,
     consumerKey,
-    createWorker: (bot, imageIntentRouter, consumerKeyOverride, imageIntentRouteLeaseMs) => new WorkerApp({
+    createWorker: (bot, imageIntentRouter, consumerKeyOverride, imageIntentRouteLeaseMs, requestUnderstandingRouter) => new WorkerApp({
       dataDir,
       sharedDb: db,
       botApp: bot,
@@ -1010,6 +1258,7 @@ function createFixture(prefix: string): {
       isBlacklistedUser: async () => false,
       imageIntentRouter,
       imageIntentRouteLeaseMs,
+      requestUnderstandingRouter,
     }),
     setWorker: (value) => { worker = value; },
     dispose: async () => {
@@ -1045,6 +1294,7 @@ function createChatBot(input: {
     async getHtmlPreviewRequest() { return undefined; },
     async isImageGenerationCommand() { return false; },
     async isSystemCommand() { return false; },
+    async requestUnderstandingPolicy() { return { allowed: true, includeRecent: true, excludedUserIds: [] }; },
     async isNaturalImageRoutingEnabled() { return true; },
     async getNaturalImageRequest() {
       input.onLegacyNatural?.();

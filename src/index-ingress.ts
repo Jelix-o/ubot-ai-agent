@@ -15,6 +15,7 @@ import path from "node:path";
 import { logError, logInfo, logWarn } from "./logger.js";
 import {
   NapCatActionNotSentError,
+  NapCatActionRejectedError,
   NapCatActionOutcomeUnknownError,
   NapCatReverseServer,
 } from "./napcat-reverse-server.js";
@@ -267,7 +268,7 @@ function obsoleteAssistanceNotice(row: Pick<OutboxRow,"kind">,error:unknown):boo
 
 export function markOutboxDeliveryFailed(
   sharedDb: SharedDb,
-  row: Pick<OutboxRow, "id" | "kind">,
+  row: Pick<OutboxRow, "id" | "kind" | "delivery_purpose">,
   error: unknown,
 ): OutboxFailureDisposition {
   if(obsoleteAssistanceNotice(row,error)){
@@ -276,7 +277,12 @@ export function markOutboxDeliveryFailed(
     return "terminal";
   }
   const retiredVoice = row.kind === "record" || row.kind === "airecord";
-  const retryable = !(error instanceof ConversationOutboxEnvelopeError) &&
+  // An explicit platform rejection has a known no-delivery outcome. Scheduled
+  // notices are immutable in time, so retrying the same rejected reminder only
+  // creates duplicate failure noise. Transport failures and uncertain outcomes
+  // retain the existing retry behavior.
+  const scheduledRejected = row.delivery_purpose === "scheduled" && error instanceof NapCatActionRejectedError;
+  const retryable = !scheduledRejected && !(error instanceof ConversationOutboxEnvelopeError) &&
     row.kind !== "request_progress" &&
     !retiredVoice &&
     (!["generated_image", "forward", "poke", "meme_image", "personal_reminder_notice", "reminder_control", "audio_asset", "audio_caption", "audio_progress", "chat_ranking_text", "chat_ranking_image"].includes(row.kind) || error instanceof NapCatActionNotSentError);
@@ -681,8 +687,13 @@ export class IngressApp {
           this.metrics.inc(row.kind.startsWith("chat_ranking_") ? "chat_ranking_notice_discarded" : "assistance_notice_discarded");
           continue;
         }
+        const disposition = error instanceof OutboxAcknowledgementError
+          ? "acknowledgement_unknown" as const
+          : markOutboxDeliveryFailed(this.sharedDb, row, error);
         if (!(error instanceof OutboxAcknowledgementError)) {
-          const disposition = markOutboxDeliveryFailed(this.sharedDb, row, error);
+          if (row.delivery_purpose === "scheduled" && error instanceof NapCatActionRejectedError && disposition === "terminal") {
+            this.metrics.inc("scheduled_delivery_rejected_terminal");
+          }
           if (row.kind === "generated_image" && disposition === "terminal") {
             this.metrics.inc("generated_image_delivery_terminal");
             if (error instanceof NapCatActionOutcomeUnknownError) {
@@ -695,6 +706,9 @@ export class IngressApp {
           outboxId: row.id,
           kind: row.kind,
           groupId: row.group_id,
+          deliveryPurpose: row.delivery_purpose,
+          disposition,
+          ...(error instanceof NapCatActionRejectedError && error.retcode !== undefined ? { retcode: error.retcode } : {}),
           error: error instanceof Error ? error.message : String(error),
         });
       }

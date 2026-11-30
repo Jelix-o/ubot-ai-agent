@@ -1,5 +1,6 @@
 import type { ParsedGroupMessage } from "../utils/message-parser.js";
 import {
+  hasSelfAvatarTargetLead,
   parseAvatarEditRequest,
   type AvatarEditRequest,
 } from "./avatar-edit-request.js";
@@ -182,7 +183,7 @@ export function parseNaturalImageRequestForIntent(
 
 function stripAvatarTarget(prompt: string, target: string, safeTarget: string | undefined): string {
   const phrase = target === "我"
-    ? "(?:我本人|我自己|我的|我|本人|自己)"
+    ? "(?:我自己的|我本人|我自己|我的|我|自己的|自己|本人)"
     : escapeRegex(safeTarget?.trim() || target.trim());
   if (!phrase) return prompt;
   return prompt
@@ -227,7 +228,7 @@ export function parseNaturalImageRequest(
   const hasReference = hasAttachment || hasTrustedReply;
   const isAuthorized = input.hasTrustedBotMention || hasGeneratedReply;
 
-  if (input.hasTrustedBotMention && /^(?:(?:让|将|把)\s*|我\s*(?:的\s*)?头像)/u.test(text)) {
+  if (input.hasTrustedBotMention && (/^(?:让|将|把)\s*/u.test(text) || hasSelfAvatarTargetLead(text))) {
     const avatar = parseAvatarEditRequest(text);
     if (avatar.kind === "avatar_edit") {
       const parsed = parsePrompt(avatar.request.action);
