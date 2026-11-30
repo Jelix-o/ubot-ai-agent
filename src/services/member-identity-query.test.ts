@@ -63,8 +63,8 @@ test("identity checks require an exact saved anchor and compare exact QQ mapping
     true,
   );
   assert.equal(
-    resolveMemberIdentityQuery(unmatchedAliasAndCard, { group, userId: "100", targets: [], botQq: "99", members: [] }).handled,
-    false,
+    resolveMemberIdentityQuery(unmatchedAliasAndCard, { group, userId: "100", targets: [], botQq: "99", members: [] }).reason,
+    "target_not_current_member",
   );
   assert.equal(isSavedIdentityComparisonSyntax("鸡哥是不是鸡某", group), true);
   assert.equal(isSavedIdentityComparisonSyntax("鸡哥是不是陌生人", group), false);
@@ -93,7 +93,7 @@ test("ordinary comparison candidates explicitly fall back without an identity cl
   const typedAtWithReply = [{ userId: "1418509802", names: [], source: "reply" as const }];
   const typedAt = resolveMemberIdentityQuery(
     parseMemberIdentityQuery("@1418509802是不是鸡哥", group, typedAtWithReply, "99")!,
-    { group, userId: "100", targets: typedAtWithReply, botQq: "99", members: [] },
+    { group, userId: "100", targets: typedAtWithReply, botQq: "99", members },
   );
   assert.equal(typedAt.status, "fallback", "a reply does not authorize a typed @QQ operand");
   assert.equal(typedAt.handled, false);

@@ -91,6 +91,7 @@ import {
   resolveMemberIdentityQuery,
   isMemberIdentityQuerySyntax,
   isSavedIdentityComparisonSyntax,
+  memberIdentityDirectoryUnavailableResolution,
   refreshIdentityDirectory,
 } from "./services/member-identity-query.js";
 import type { ScheduledReminderService } from "./services/scheduled-reminder-service.js";
@@ -439,6 +440,8 @@ interface MessageInteractionContext {
 interface ConversationOptions {
   automaticReply?: boolean;
   allowControlledMention?: boolean;
+  /** True only for a real platform @bot segment on the current message. */
+  hasTrustedBotMention?: boolean;
   /** Explicit normal text paths only; live chat, commands and voice omit this. */
   allowNormalChatMeme?: boolean;
   scenarioInstruction?: string;
@@ -1389,6 +1392,7 @@ export class BotApplication {
         messageContext,
         {
           allowControlledMention: parsedMessage.hasAtBot,
+          hasTrustedBotMention: parsedMessage.hasAtBot,
           allowNormalChatMeme,
         },
         conversationRoute,
@@ -4159,7 +4163,9 @@ export class BotApplication {
       : undefined;
     const identityQuery = visualImagePersonQuery
       ? undefined
-      : parseMemberIdentityQuery(normalizedUserInput, groupConfig, messageContext.interactionTargets, this.botQq);
+      : parseMemberIdentityQuery(normalizedUserInput, groupConfig, messageContext.interactionTargets, this.botQq, {
+        directedByTrustedBotMention: options.hasTrustedBotMention === true,
+      });
     if (identityQuery) {
       const identityHandled = await this.identityQueryLock.run(`${groupConfig.groupId}:${conversationRoute?.turnId ?? messageContext.sourceMessageId ?? userId}`, async () => {
         if (conversationRoute && this.conversationContextRepository?.hasAssistantReplyForTurn?.(conversationRoute.branchId, conversationRoute.turnId)) return true;
@@ -4179,12 +4185,13 @@ export class BotApplication {
             directoryStatus = "read";
           } catch (error) {
             directoryStatus = error instanceof Error && error.message === "identity_directory_timeout" ? "timeout" : "unavailable";
+            answer = memberIdentityDirectoryUnavailableResolution(identityQuery);
           }
         }
         if (!answer.handled) {
           logInfo("Member identity comparison resumed normal conversation.", {
             groupId: groupConfig.groupId, memberQueryType: "identity_check", identityQueryKind: answer.kind,
-            identityQueryStatus: answer.status, targetUserIds: answer.targetIds,
+            identityQueryStatus: answer.status, targetCount: answer.targetIds.length,
             memberQueryResolutionSource: answer.source, memberQueryUnresolvedReason: answer.reason,
             identityDirectoryStatus: directoryStatus, memorySubjectUserIds: [],
           });
@@ -4195,7 +4202,7 @@ export class BotApplication {
         await this.persistAssistantContext(conversationRoute, answer.text, receipt ? [receipt] : []);
         logInfo("Completed verified member identity query.", {
           groupId: groupConfig.groupId, memberQueryType: "identity_check", identityQueryKind: answer.kind,
-          identityQueryStatus: answer.status, targetUserIds: answer.targetIds,
+          identityQueryStatus: answer.status, targetCount: answer.targetIds.length,
           memberQueryResolutionSource: answer.source, memberQueryUnresolvedReason: answer.reason,
           identityDirectoryStatus: directoryStatus, memorySubjectUserIds: [],
         });

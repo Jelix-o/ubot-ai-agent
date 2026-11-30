@@ -93,7 +93,7 @@ test("parses the avatar-edit form with optional command, 的 and 头像", () => 
   assert.deepEqual(parseAvatarEditRequest("让头像去跑步"), { kind: "invalid_avatar_edit", code: "target_missing" });
 });
 
-test("resolves self, one verified @, QQ, a unique manual primary name and exact member names", () => {
+test("resolves self, one verified @, QQ, every unique manual alias and exact member names", () => {
   assert.deepEqual(resolve(matchedRequest("让我头像去跳舞")), {
     ok: true, target: { userId: REQUESTER_QQ, source: "self" },
   });
@@ -107,7 +107,10 @@ test("resolves self, one verified @, QQ, a unique manual primary name and exact 
     ok: true, target: { userId: "40001", source: "manual_identity" },
   });
   assert.deepEqual(resolve(matchedRequest("让阿张头像去跳舞")), {
-    ok: true, target: { userId: "30001", source: "member_name" },
+    ok: true, target: { userId: "30001", source: "manual_identity" },
+  });
+  assert.deepEqual(resolve(matchedRequest("让小王头像去跳舞")), {
+    ok: true, target: { userId: "40001", source: "manual_identity" },
   });
   assert.deepEqual(resolve(matchedRequest("让项目经理头像去跳舞")), {
     ok: true, target: { userId: "40001", source: "member_name" },

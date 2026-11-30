@@ -139,6 +139,52 @@ test("Worker classifies a trusted mention once and passes only the locally mater
   });
 });
 
+test("Worker materializes a verified member avatar after a conjunction before 的头像", async t => {
+  const fixture = createFixture("worker-avatar-conjunction-");
+  t.after(() => fixture.dispose());
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  const bot = createChatBot({ handled });
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ), ...facts,
+    // Match BotApplication's display-safe prompt reconstruction: a structured
+    // member mention never exposes the account identifier to image prompting.
+    promptText: "把这张图和 一位群成员 的头像结合一下生成一个头像",
+    hasTrustedReply: facts.hasTrustedReply === true,
+    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify(input) {
+      const marker = input.sanitizedText.match(/\[MEMBER_MENTION_[^\]]+\]/u)?.[0];
+      assert.ok(marker, "the real member @ must stay opaque to the classifier");
+      return { action: "avatar_edit", avatarTarget: marker, missingFields: [], modelId: "intent", model: "intent" };
+    },
+  });
+  fixture.setWorker(worker);
+  fixture.insert({
+    msgId: "conjunction-avatar",
+    text: "把这张图和群成员的头像结合一下生成一个头像",
+    canonicalSegmentsJson: JSON.stringify([
+      { type: "at", qq: BOT_QQ },
+      { type: "text", text: " 把这张图和" },
+      { type: "image", url: "https://example.invalid/reference.png" },
+      { type: "text", text: "" },
+      { type: "at", qq: TARGET_QQ },
+      { type: "text", text: "的头像结合一下生成一个头像" },
+    ]),
+  });
+  worker.start();
+  await waitFor(() => handled.length === 1);
+
+  const request = handled[0]?.options?.naturalImageRequest as {
+    kind: string; prompt?: string; request?: { targetText: string };
+  };
+  assert.equal(request.kind, "avatar_edit");
+  assert.equal(request.request?.targetText, `@${TARGET_QQ}`);
+  assert.doesNotMatch(request.prompt ?? "", new RegExp(TARGET_QQ, "u"));
+  assert.doesNotMatch(request.prompt ?? "", /一位群成员/u);
+});
+
 test("Worker records an unconfigured router as chat and never invokes the legacy natural parser", async (t) => {
   const fixture = createFixture("worker-image-intent-unconfigured-");
   t.after(() => fixture.dispose());
@@ -744,16 +790,15 @@ test("a same-member natural avatar supplement consumes one durable pending reque
   const supplementRow = fixture.insert({
     msgId: "pending-avatar-target",
     text: "我的",
-    canonicalSegmentsJson: botMentionSegments("我的"),
+    // The user normally answers the clarification with just the target,
+    // without mentioning the bot again.  This must be a host-only recovery,
+    // not another model classification that can retain stale target markers.
+    canonicalSegmentsJson: JSON.stringify([{ type: "text", text: "我的" }]),
   });
   worker.start();
   await waitFor(() => handled.length === 2);
 
-  assert.deepEqual(classifierInputs[1]?.pending, {
-    action: "avatar_edit",
-    missingFields: ["target"],
-    messages: ["[BOT_MENTION] 把头像做成太空人"],
-  });
+  assert.equal(classifierInputs.length, 1, "a target-only supplement must not depend on a second model route");
   assert.deepEqual(handled[1]?.options?.naturalImageRequest, {
     kind: "avatar_edit",
     prompt: "把头像做成太空人",
@@ -817,7 +862,7 @@ test("pending avatar markers keep their original member and preserve conflicting
   }), { ok: false, code: "multiple_mentions" });
 });
 
-test("a real target-only mention completes a missing avatar target", async t => {
+test("a bare real target-only mention completes a missing avatar target without model carryover", async t => {
   const fixture = createFixture("pending-avatar-real-mention-");
   t.after(() => fixture.dispose());
   const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
@@ -829,9 +874,9 @@ test("a real target-only mention completes a missing avatar target", async t => 
   const worker = fixture.createWorker(bot, {
     async isConfigured() { return true; },
     async classify(input) {
+      assert.equal(input.pending, undefined, "host recovery must bypass the model for the target-only follow-up");
       return { action: "avatar_edit", modelId: "intent", model: "intent",
-        ...(input.pending ? { avatarTarget: input.sanitizedText.match(/\[MEMBER_MENTION_[^\]]+\]/u)![0],
-          missingFields: [], continuesPending: true } : { missingFields: ["target"] }) };
+        missingFields: ["target"] };
     },
   });
   fixture.setWorker(worker);
@@ -839,12 +884,81 @@ test("a real target-only mention completes a missing avatar target", async t => 
   worker.start();
   await waitFor(() => handled.length === 1);
   fixture.insert({ msgId: "target-only", text: `@${TARGET_QQ}`, canonicalSegmentsJson: JSON.stringify([
-    { type: "at", qq: BOT_QQ }, { type: "at", qq: TARGET_QQ },
+    { type: "at", qq: TARGET_QQ },
   ]) });
   await waitFor(() => handled.length === 2);
   const request = handled[1]?.options?.naturalImageRequest as { kind: string; request: { targetText: string } };
   assert.equal(request.kind, "avatar_edit");
   assert.equal(request.request.targetText, `@${TARGET_QQ}`);
+
+  // Mentioning the bot again is allowed too, but must use the same host-only
+  // narrow grammar rather than delegating the short reply to the classifier.
+  fixture.insert({ msgId: "missing-again", text: "把头像做成飞行员", canonicalSegmentsJson: botMentionSegments("把头像做成飞行员") });
+  await waitFor(() => handled.length === 3);
+  fixture.insert({ msgId: "bot-and-target", text: `@${TARGET_QQ}`, canonicalSegmentsJson: JSON.stringify([
+    { type: "at", qq: BOT_QQ }, { type: "at", qq: TARGET_QQ },
+  ]) });
+  await waitFor(() => handled.length === 4);
+  const botAndTarget = handled[3]?.options?.naturalImageRequest as { kind: string; request: { targetText: string } };
+  assert.equal(botAndTarget.kind, "avatar_edit");
+  assert.equal(botAndTarget.request.targetText, `@${TARGET_QQ}`);
+});
+
+test("target-only avatar recovery rejects foreign, expired, multiple, and prose-bearing supplements", async t => {
+  const fixture = createFixture("pending-avatar-target-rejection-");
+  t.after(() => fixture.dispose());
+  const handled: Array<{ messageId: string; options: Record<string, unknown> | undefined }> = [];
+  let classifierCalls = 0;
+  const bot = createChatBot({ handled });
+  bot.getNaturalImageRequestForIntent = async (event, facts, action, details) => parseNaturalImageRequestForIntent({
+    message: parseGroupMessage(event.message, BOT_QQ), ...facts,
+    hasTrustedReply: facts.hasTrustedReply === true,
+    replyIsGeneratedImage: facts.replyIsGeneratedImage === true,
+  }, action, details);
+  const worker = fixture.createWorker(bot, {
+    async isConfigured() { return true; },
+    async classify() {
+      classifierCalls += 1;
+      return { action: "avatar_edit", missingFields: ["target"], modelId: "intent", model: "intent" };
+    },
+  });
+  fixture.setWorker(worker);
+  const original = fixture.insert({
+    msgId: "missing-target",
+    text: "把头像做成太空人",
+    canonicalSegmentsJson: botMentionSegments("把头像做成太空人"),
+  });
+  worker.start();
+  await waitFor(() => handled.length === 1);
+
+  const rejectedRows = [
+    fixture.insert({
+      msgId: "extra-prose", text: `@${TARGET_QQ} 让它更可爱`,
+      canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }, { type: "text", text: " 让它更可爱" }]),
+    }),
+    fixture.insert({
+      msgId: "multiple-members", text: "两个成员",
+      canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }, { type: "at", qq: "54322" }]),
+    }),
+    fixture.insert({
+      msgId: "foreign-member", text: `@${TARGET_QQ}`, userId: "20002",
+      canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }]),
+    }),
+  ];
+  await waitFor(() => Number(fixture.db.db.prepare("SELECT watermark_id FROM consumers WHERE key = ?").get(fixture.consumerKey)?.watermark_id) >= rejectedRows.at(-1)!);
+  for (const rowId of rejectedRows) {
+    assert.equal(fixture.db.db.prepare("SELECT count(*) AS count FROM image_intent_routes WHERE source_row_id = ?").get(rowId)?.count, 0);
+  }
+  assert.equal(classifierCalls, 1, "rejected target-only fragments must not create another image route");
+
+  fixture.db.db.prepare("UPDATE image_pending_requests SET expires_at = ? WHERE source_row_id = ?").run(Date.now() - 1, original);
+  const expired = fixture.insert({
+    msgId: "expired-target", text: `@${TARGET_QQ}`,
+    canonicalSegmentsJson: JSON.stringify([{ type: "at", qq: TARGET_QQ }]),
+  });
+  await waitFor(() => Number(fixture.db.db.prepare("SELECT watermark_id FROM consumers WHERE key = ?").get(fixture.consumerKey)?.watermark_id) >= expired);
+  assert.equal(fixture.db.db.prepare("SELECT count(*) AS count FROM image_intent_routes WHERE source_row_id = ?").get(expired)?.count, 0);
+  assert.equal(classifierCalls, 1);
 });
 
 test("image permission preflight prevents classifier and legacy rule fallback", async t => {
@@ -870,7 +984,14 @@ function createFixture(prefix: string): {
     imageIntentRouteLeaseMs?: number,
   ) => WorkerApp;
   dispose: () => Promise<void>;
-  insert: (input: { msgId: string; text: string; canonicalSegmentsJson: string }) => number;
+  insert: (input: {
+    msgId: string;
+    text: string;
+    canonicalSegmentsJson: string;
+    userId?: string;
+    groupId?: string;
+    createdAt?: number;
+  }) => number;
   setWorker: (worker: WorkerApp) => void;
   consumerKey: string;
 } {
@@ -896,18 +1017,18 @@ function createFixture(prefix: string): {
       db.close();
       rmSync(dataDir, { recursive: true, force: true });
     },
-    insert: ({ msgId, text, canonicalSegmentsJson }) => db.insertMessage({
-      groupId: GROUP_ID,
-      userId: "20001",
+    insert: ({ msgId, text, canonicalSegmentsJson, userId = "20001", groupId = GROUP_ID, createdAt = Date.now() }) => db.insertMessage({
+      groupId,
+      userId,
       selfId: BOT_QQ,
       msgId,
-      msgTime: Date.now(),
+      msgTime: createdAt,
       text,
       imagesJson: "[]",
       canonicalSegmentsJson,
       hasAtBot: true,
       isBotMsg: false,
-      createdAt: Date.now(),
+      createdAt,
     }),
   };
 }

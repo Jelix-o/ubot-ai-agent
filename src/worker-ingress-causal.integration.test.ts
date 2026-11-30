@@ -2247,10 +2247,13 @@ const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.pre
 
 test("identity replay: saved who queries skip topic/reply models and all profile reads, then publish through outbox", async t => {
   const memory = new Proxy({}, { get() { throw new Error("identity must not read member profiles"); } }) as TestBotOptions["groupMemoryStore"];
-  const f = conversationReplay(t, { manualIdentities: replayIdentities, ambientGroupContextEnabled: false, memoryDisabledUserIds: ["20002"] }, false, memory);
+  const f = conversationReplay(t, { manualIdentities: replayIdentities, ambientGroupContextEnabled: false }, false, memory);
   f.add("旁边的话题不该影响身份查询", "20002", { passive: true });
   let directoryReads = 0;
-  f.transport.listGroupMembers = async () => { directoryReads++; throw new Error("unnecessary directory read"); };
+  f.transport.listGroupMembers = async () => {
+    directoryReads++;
+    return [{ user_id: Number(USER_ID), card: "成员甲" }, { user_id: 20002, card: "成员乙" }];
+  };
   const a = await f.ask("甲别称是谁");
   const b = await f.ask("谁是乙别称");
   await f.ask("认识甲别称吗");
@@ -2258,12 +2261,12 @@ test("identity replay: saved who queries skip topic/reply models and all profile
   await f.ask("管理员是谁");
   assert.equal(f.ai.resolutions.length, 0);
   assert.equal(f.ai.calls.length, 0);
-  assert.equal(directoryReads, 0);
+  assert.equal(directoryReads, 5);
   const rows = identityOutbox(f);
   assert.equal(rows.length, 5);
-  assert.equal(rows[0].text, "甲别称就是成员甲。");
-  assert.equal(rows[1].text, "乙别称就是成员乙。");
-  assert.equal(rows[3].text, "你是成员甲。");
+  assert.equal(rows[0].text, `这位是群里「成员甲」（QQ ${USER_ID}）。`);
+  assert.equal(rows[1].text, "这位是群里「成员乙」（QQ 20002）。");
+  assert.equal(rows[3].text, `你是群里「成员甲」（QQ ${USER_ID}）。`);
   assert.equal(rows[0].reply_to, a.id);
   assert.equal(rows[1].reply_to, b.id);
   assert.ok(rows.every(row => row.status === "pending"));
@@ -2273,14 +2276,17 @@ test("identity replay: saved who queries skip topic/reply models and all profile
 
 test("identity replay: real mentions and same-group quoted authors resolve, conflicts and duplicate names clarify", async t => {
   const f = conversationReplay(t, { manualIdentities: replayIdentities });
+  f.transport.listGroupMembers = async () => [
+    { user_id: Number(USER_ID), card: "成员甲" }, { user_id: 20002, card: "成员乙" }, { user_id: 20003, card: "成员丙" },
+  ];
   const mention = f.add("他是谁");
   (mention.event.message as any[]).push({ type: "at", data: { qq: "20002" } });
   const route = await f.bot.prepareConversationRoute(mention.input);
   await f.bot.handleGroupMessage(mention.event, undefined, route);
-  assert.equal(identityOutbox(f)[0].text, "这位是成员乙。");
+  assert.equal(identityOutbox(f)[0].text, "这位是群里「成员乙」（QQ 20002）。");
   f.transport.getMessage = async id => ({ messageId: id, groupId: GROUP_ID, userId: "20002", text: "旧发言", images: [] });
   await f.ask("他是谁", USER_ID, { replyToMessageId: "quoted-author" });
-  assert.equal(identityOutbox(f)[1].text, "这位是成员乙。");
+  assert.equal(identityOutbox(f)[1].text, "这位是群里「成员乙」（QQ 20002）。");
   const conflict = f.add("甲别称是谁");
   (conflict.event.message as any[]).push({ type: "at", data: { qq: "20002" } });
   await f.bot.handleGroupMessage(conflict.event, undefined, await f.bot.prepareConversationRoute(conflict.input));
@@ -2300,10 +2306,10 @@ test("identity replay: directory rename and failure keep confirmed account mappi
   assert.match(identityOutbox(f)[0].text, /全新名片/);
   f.transport.listGroupMembers = async () => { throw new Error("directory offline"); };
   await f.ask("成员甲是谁");
-  assert.match(identityOutbox(f)[1].text, /能对上人/);
-  assert.doesNotMatch(identityOutbox(f)[1].text, /不认识|无法确认|全新名片/);
+  assert.match(identityOutbox(f)[1].text, /暂时无法核验当前群成员/);
+  assert.doesNotMatch(identityOutbox(f)[1].text, /成员甲|全新名片/);
   await f.ask("甲别称是不是成员甲");
-  assert.match(identityOutbox(f)[2].text, /^是同一位/);
+  assert.match(identityOutbox(f)[2].text, /暂时无法核验当前群成员/);
   assert.equal(f.ai.calls.length + f.ai.resolutions.length, 0);
 });
 
@@ -2335,7 +2341,7 @@ test("identity replay: directory deadline preserves a known mapping and late res
   f.transport.listGroupMembers = () => new Promise(resolve => { finish = resolve; });
   await f.ask("成员甲是谁");
   assert.equal(identityOutbox(f).length, 1);
-  assert.match(identityOutbox(f)[0].text, /能对上人/);
+  assert.match(identityOutbox(f)[0].text, /暂时无法核验当前群成员/);
   finish([{ user_id: 20001, card: "迟到的名片" }]);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(identityOutbox(f).length, 1);
@@ -2877,6 +2883,7 @@ test("replay: a named alias and a real @ remain identity lookups even when a rec
   const f = conversationReplay(t, { manualIdentities: [
     { userIds: ["20002"], names: ["成员乙", "鸡哥"] },
   ] });
+  f.transport.listGroupMembers = async () => [{ user_id: 20002, card: "成员乙" }];
   const image = f.add("", USER_ID, { image: true, imageUrl: "https://example.test/incidental.png", passive: true });
   await f.ask("鸡哥是谁", USER_ID, { elapsed: 37_000 });
   const mention = f.add("他是谁", USER_ID);
@@ -2886,8 +2893,8 @@ test("replay: a named alias and a real @ remain identity lookups even when a rec
 
   const rows = identityOutbox(f);
   assert.equal(f.ai.calls.length, 0);
-  assert.equal(rows[0]?.text, "鸡哥就是成员乙。");
-  assert.equal(rows[1]?.text, "这位是成员乙。");
+  assert.equal(rows[0]?.text, "这位是群里「成员乙」（QQ 20002）。");
+  assert.equal(rows[1]?.text, "这位是群里「成员乙」（QQ 20002）。");
   assert.ok(image.id);
 });
 
@@ -2895,6 +2902,7 @@ test("replay: an unrelated recent image does not turn a real @ identity query in
   const f = conversationReplay(t, {
     manualIdentities: [{ userIds: ["20002"], names: ["成员乙"] }],
   });
+  f.transport.listGroupMembers = async () => [{ user_id: 20002, card: "成员乙" }];
   f.add("", USER_ID, { image: true, imageUrl: "https://example.test/unrelated.png", passive: true });
   const mention = f.add("他是谁", USER_ID);
   (mention.event.message as any[]).push({ type: "at", data: { qq: "20002" } });
@@ -2903,7 +2911,7 @@ test("replay: an unrelated recent image does not turn a real @ identity query in
 
   assert.equal(f.ai.calls.length, 0);
   assert.equal(f.ai.resolutions.length, 0);
-  assert.equal(identityOutbox(f).at(-1)?.text, "这位是成员乙。");
+  assert.equal(identityOutbox(f).at(-1)?.text, "这位是群里「成员乙」（QQ 20002）。");
 });
 
 test("replay: a short reaction to an acknowledged bot reply keeps the quoted reply as the authority anchor", async t => {

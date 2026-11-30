@@ -122,7 +122,8 @@ export function parseAvatarEditRequest(input: string): AvatarEditRequestParseRes
 
 /**
  * Resolves one target from an already-refreshed group directory. It uses exact
- * matching only: a QQ number, a message-segment @, a manual primary name, or
+ * matching only: a QQ number, a message-segment @, any configured manual
+ * alias, or
  * a member card/nickname. It intentionally never does fuzzy matching.
  */
 export function resolveAvatarEditTarget(
@@ -173,7 +174,7 @@ export function resolveAvatarEditTarget(
   }
 
   const manualMatches = (input.manualIdentities ?? []).filter((identity) =>
-    normalizeName(identity.names[0] ?? "") === normalizedCandidate,
+    identity.names.some((name) => normalizeName(name) === normalizedCandidate),
   );
   if (manualMatches.length > 0) {
     const memberIds = uniqueUserIds(manualMatches.flatMap((identity) => identity.userIds))

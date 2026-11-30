@@ -1,6 +1,8 @@
 import type { AiInteractionTarget, GroupBotConfig, NapcatGroupMember } from "../types.js";
 
 export const IDENTITY_UNCONFIRMED = "暂时无法确认这两个称呼是否指同一位群友，请明确 @ 或回复要核对的成员。";
+const IDENTITY_DIRECTORY_UNAVAILABLE = "暂时无法核验当前群成员，请稍后重试或使用真实 @ 指定成员。";
+const IDENTITY_PRIVACY_UNAVAILABLE = "暂时不能提供这位成员的身份资料。";
 const normalize = (text: string) => text.normalize("NFKC").toLocaleLowerCase("zh-CN").replace(/\s+/gu, "");
 
 function exactAliasIds(group: GroupBotConfig, label: string): string[] {
@@ -14,7 +16,14 @@ export interface MemberIdentityQuery {
   kind: "who" | "recognize" | "self" | "compare";
   label: string;
   groupScoped?: boolean;
+  /** A real platform @bot segment, never text that merely resembles one. */
+  directedByTrustedBotMention?: boolean;
   check?: IdentityCheck;
+}
+
+export interface MemberIdentityQueryOptions {
+  /** Enables an exact, current-group lookup for a bare QQ/name question. */
+  directedByTrustedBotMention?: boolean;
 }
 
 export interface MemberIdentityResolution {
@@ -76,6 +85,31 @@ function identityLabel(text: string): { kind: "who" | "recognize"; label: string
   return { kind: recognize ? "recognize" : "who", label: label.replace(/^(?:群里|本群|我们群)(?:的)?/u, "").trim(), groupScoped };
 }
 
+/**
+ * Removes only a small set of conversational fillers that can occur between
+ * an explicit group anchor and an exact member label. This is intentionally
+ * not fuzzy matching: spelling, aliases and platform names remain exact.
+ */
+export function normalizeIdentityLookupLabel(
+  raw: string,
+  context: { groupScoped: boolean; hasVerifiedMemberAnchor: boolean },
+): string {
+  let value = raw.normalize("NFKC").trim();
+  if (!context.groupScoped && !context.hasVerifiedMemberAnchor) return value;
+  // "群里说的小菜鸡是谁" and "@成员 叫做什么" are common spoken forms.
+  // At most two adjacent fillers are removed so a real name is never scanned
+  // or shortened beyond this syntactic position.
+  for (let index = 0; index < 2; index += 1) {
+    const next = value.replace(
+      /^(?:(?:说的?|叫(?:做|作)?|称(?:作|为)?)(?:的)?|(?:那个|这位)(?:叫)?)(?:[，,：:\s]*)/u,
+      "",
+    ).trim();
+    if (next === value) break;
+    value = next;
+  }
+  return value;
+}
+
 /** A cheap syntactic check for queue routing; it never authorizes member data reads. */
 export function isMemberIdentityQuerySyntax(text: string): boolean {
   return Boolean(identityLabel(text.replace(/@\d+\b/gu, "").trim()));
@@ -92,26 +126,74 @@ export function isSavedIdentityComparisonSyntax(text: string, group: GroupBotCon
 }
 
 /** Unknown unanchored names stay ordinary questions, including public figures. */
-export function parseMemberIdentityQuery(text: string, group: GroupBotConfig, targets: AiInteractionTarget[], botQq: string): MemberIdentityQuery | undefined {
+export function parseMemberIdentityQuery(
+  text: string,
+  group: GroupBotConfig,
+  targets: AiInteractionTarget[],
+  botQq: string,
+  options: MemberIdentityQueryOptions = {},
+): MemberIdentityQuery | undefined {
   if (isExplicitImagePersonQuestion(text)) return undefined;
   const check = parseIdentityCheck(text, group, targets, botQq);
   if (check) return { kind: "compare", label: check.left, check };
   const explicit = realTargetIds(targets, botQq);
+  const mentioned = realMentionIds(targets, botQq);
   const parsed = identityLabel(text.replace(/@(\d+)\b/gu, (token, id: string) => explicit.includes(id) ? "" : token).trim());
   if (!parsed) return undefined;
-  if (/^(?:我|本人|自己)$/u.test(parsed.label)) return { ...parsed, kind: "self" };
-  if (!parsed.groupScoped && !personPronoun.test(parsed.label) && !exactAliasIds(group, parsed.label).length && !realTargetIds(targets, botQq).length) return undefined;
-  return parsed;
+  const label = normalizeIdentityLookupLabel(parsed.label, {
+    groupScoped: parsed.groupScoped,
+    // A quoted/replied-to author remains useful for "他是谁", but it must
+    // never authorize a typed QQ or bare platform-name directory lookup.
+    hasVerifiedMemberAnchor: mentioned.length > 0,
+  });
+  if (/^(?:我|本人|自己)$/u.test(label)) return { ...parsed, label, kind: "self", directedByTrustedBotMention: options.directedByTrustedBotMention === true };
+  const savedAlias = exactAliasIds(group, label).length > 0;
+  const canReadCurrentGroup = parsed.groupScoped || options.directedByTrustedBotMention === true || mentioned.length > 0 || savedAlias;
+  if (!canReadCurrentGroup && !personPronoun.test(label)) return undefined;
+  return { ...parsed, label, directedByTrustedBotMention: options.directedByTrustedBotMention === true };
 }
 
 export function resolveMemberIdentityQuery(query: MemberIdentityQuery, args: {
   group: GroupBotConfig; userId: string; targets: AiInteractionTarget[]; botQq: string;
   members?: NapcatGroupMember[]; senderCard?: string; senderNickname?: string;
 }): MemberIdentityResolution {
-  const { group, members = [] } = args;
+  const { group } = args;
+  const members = args.members ?? [];
   const explicit = realTargetIds(args.targets, args.botQq);
   if (query.kind === "compare") {
+    // A deterministic comparison still identifies group members. Resolve it
+    // only after a current roster read so departed and privacy-opted-out
+    // accounts never leak through a saved alias.
+    if (!query.check!.fallbackReason && args.members === undefined) {
+      return {
+        kind: query.kind,
+        status: "fallback",
+        source: explicit.length ? "member_object" : "saved_alias",
+        targetIds: [],
+        reason: "directory_required",
+        text: "",
+        needsDirectory: true,
+        handled: false,
+      };
+    }
     const answer = answerIdentityCheck(query.check!, group, members);
+    if (!query.check!.fallbackReason && answer.targetIds.length) {
+      const currentIds = new Set(members.map(member => String(member.user_id)));
+      if (answer.targetIds.some(id => !currentIds.has(id))) {
+        return {
+          kind: query.kind, status: "unknown", source: explicit.length ? "member_object" : "saved_alias",
+          targetIds: [], reason: "target_not_current_member",
+          text: "这个成员不在当前群成员目录中，请使用真实 @ 重新确认。", needsDirectory: false, handled: true,
+        };
+      }
+      if (answer.targetIds.some(id => (group.memoryDisabledUserIds ?? []).includes(id))) {
+        return {
+          kind: query.kind, status: "unknown", source: explicit.length ? "member_object" : "saved_alias",
+          targetIds: [], reason: "privacy_opt_out", text: IDENTITY_PRIVACY_UNAVAILABLE,
+          needsDirectory: false, handled: true,
+        };
+      }
+    }
     return {
       kind: query.kind,
       status: !answer.handled ? "fallback" : ["same_qq", "different_qq"].includes(answer.reason) ? "resolved" : answer.reason === "target_conflict" ? "conflict" : "ambiguous",
@@ -120,40 +202,114 @@ export function resolveMemberIdentityQuery(query: MemberIdentityQuery, args: {
       needsDirectory: !answer.handled && args.members === undefined && identityCheckNeedsDirectory(query.check!, group),
     };
   }
-  let ids = query.kind === "self" ? [args.userId] : exactAliasIds(group, query.label);
-  let source: MemberIdentityResolution["source"] = query.kind === "self" ? "current_speaker" : ids.length ? "saved_alias" : "member_object";
-  const result = (status: MemberIdentityResolution["status"], reason: string, text: string, needsDirectory = false): MemberIdentityResolution =>
-    ({ kind: query.kind, status, source, targetIds: ids, reason, text, needsDirectory, handled: true });
-  if (ids.length > 1) return result("ambiguous", "ambiguous_saved_alias", "这个称呼对应不止一位群友，你 @ 一下要问的那位？");
-  if (query.kind !== "self" && ids.length && explicit.some(id => id !== ids[0])) return result("conflict", "target_conflict", "你问的是这个外号对应的人，还是你 @ 或引用的那位？");
-  if (/^\d+$/u.test(query.label)) return result("unknown", "unverified_numeric_label", "请用真实 @ 或引用消息指定成员。");
-  if (!ids.length && (!query.label || personPronoun.test(query.label) || /^@\d+$/u.test(query.label))) {
-    ids = /^@\d+$/u.test(query.label) ? explicit.filter(id => id === query.label.slice(1)) : explicit;
-    if (ids.length !== 1) return result("ambiguous", "missing_member_object", "你指的是哪位？@ 一下或引用他的消息就行。");
+  const aliases = query.kind === "self" ? [args.userId] : exactAliasIds(group, query.label);
+  const sourceForAlias: MemberIdentityResolution["source"] = query.kind === "self" ? "current_speaker" : aliases.length ? "saved_alias" : "member_object";
+  const result = (
+    status: MemberIdentityResolution["status"],
+    source: MemberIdentityResolution["source"],
+    targetIds: string[],
+    reason: string,
+    text: string,
+    needsDirectory = false,
+    handled = true,
+  ): MemberIdentityResolution => ({ kind: query.kind, status, source, targetIds, reason, text, needsDirectory, handled });
+
+  if (aliases.length > 1) {
+    return result("ambiguous", "saved_alias", aliases, "ambiguous_saved_alias", "这个称呼对应不止一位群友，你 @ 一下要问的那位？");
   }
-  if (!ids.length) {
-    ids = [...new Set(members.filter(member => [member.card, member.nickname].some(name => name && normalize(name) === normalize(query.label)))
+  if (query.kind !== "self" && aliases.length && explicit.some(id => id !== aliases[0])) {
+    return result("conflict", sourceForAlias, aliases, "target_conflict", "你问的是这个外号对应的人，还是你 @ 或引用的那位？");
+  }
+
+  const literalAt = /^@(\d+)$/u.exec(query.label)?.[1];
+  const mentionIds = realMentionIds(args.targets, args.botQq);
+  if (literalAt && !mentionIds.includes(literalAt)) {
+    return result("unknown", "member_object", [], "unverified_mention", "请使用消息里的真实 @ 指定成员。");
+  }
+  if (query.kind !== "self" && (!query.label || personPronoun.test(query.label) || literalAt) && explicit.length !== 1) {
+    return result("ambiguous", "member_object", explicit, "missing_member_object", "你指的是哪位？@ 一下或引用他的消息就行。");
+  }
+
+  // A group identity answer must be tied to a fresh directory response. This
+  // prevents stale aliases from identifying a member who has since left.
+  if (args.members === undefined) {
+    return result("unknown", sourceForAlias, aliases.length ? aliases : explicit, "directory_required", "", true, false);
+  }
+
+  let ids: string[];
+  let source: MemberIdentityResolution["source"];
+  if (query.kind === "self") {
+    ids = [args.userId];
+    source = "current_speaker";
+  } else if (aliases.length === 1) {
+    ids = aliases;
+    source = "saved_alias";
+  } else if (literalAt) {
+    ids = [literalAt];
+    source = "member_object";
+  } else if (!query.label || personPronoun.test(query.label)) {
+    ids = explicit;
+    source = "member_object";
+  } else if (/^\d+$/u.test(query.label)) {
+    ids = members.filter(member => String(member.user_id) === query.label).map(member => String(member.user_id));
+    source = "directory";
+  } else {
+    ids = [...new Set(members
+      .filter(member => [member.card, member.nickname].some(name => name && normalize(name) === normalize(query.label)))
       .map(member => String(member.user_id)))];
     source = "directory";
-    if (ids.length > 1) return result("ambiguous", "duplicate_platform_name", "群里不止一位用这个名字，你 @ 一下要问的那位？");
-    if (!ids.length) return result("unknown", "unknown_member_name", "这个称呼还没对上具体群友，你 @ 一下那位？", members.length === 0);
-    if (explicit.some(id => id !== ids[0])) return result("conflict", "target_conflict", "这个名字和你 @ 或引用的成员对不上，你问哪位？");
   }
-  const identities = (group.manualIdentities ?? []).filter(identity => identity.userIds.includes(ids[0]!));
-  const canonical = identities.length === 1 ? identities[0]!.names[0] : undefined;
-  const member = members.find(member => String(member.user_id) === ids[0]);
-  const platformName = member?.card?.trim() || member?.nickname?.trim() ||
-    (query.kind === "self" ? args.senderCard?.trim() || args.senderNickname?.trim() : undefined);
-  if (query.kind === "self") return result("resolved", "current_speaker", canonical || platformName ? `你是${canonical || platformName}。` : "我能确认你的发言账号，但还没拿到你的称呼。", !canonical && !platformName);
+
+  if (ids.length > 1) {
+    return result("ambiguous", source, ids, "duplicate_platform_name", "群里不止一位用这个名字，你 @ 一下要问的那位？");
+  }
+  if (!ids.length) {
+    // A bare, bot-addressed ordinary name can still be a public-figure or
+    // normal knowledge question. Once the fresh current-group lookup finds
+    // no exact member, return it to normal chat. Group-scoped and numeric
+    // forms remain deterministic identity requests and never guess.
+    if (!query.groupScoped && query.directedByTrustedBotMention === true &&
+        !/^\d+$/u.test(query.label) && !aliases.length && !literalAt && !explicit.length) {
+      return result("fallback", source, [], "unknown_member_name", "", false, false);
+    }
+    return result("unknown", source, [], /^\d+$/u.test(query.label) ? "unknown_member_qq" : "unknown_member_name", "这个称呼还没对上当前群里的具体成员，你 @ 一下那位？");
+  }
+  if (query.kind !== "self" && explicit.some(id => id !== ids[0])) {
+    return result("conflict", source, ids, "target_conflict", "这个名字和你 @ 或引用的成员对不上，你问哪位？");
+  }
+
+  const userId = ids[0]!;
+  const member = members.find(item => String(item.user_id) === userId);
+  if (!member) {
+    return result("unknown", source, [userId], "target_not_current_member", "这个成员不在当前群成员目录中，请使用真实 @ 重新确认。");
+  }
+  if ((group.memoryDisabledUserIds ?? []).includes(userId)) {
+    return result("unknown", source, [userId], "privacy_opt_out", IDENTITY_PRIVACY_UNAVAILABLE);
+  }
+  const platformName = member.card?.trim() || member.nickname?.trim();
+  if (query.kind === "self") {
+    return result("resolved", source, [userId], "current_speaker", platformName
+      ? `你是群里「${platformName}」（QQ ${userId}）。`
+      : `你是当前群成员（QQ ${userId}）。`);
+  }
   const intro = query.kind === "recognize" ? "认识，" : "";
-  if (canonical && query.label && normalize(canonical) !== normalize(query.label) && !personPronoun.test(query.label) && !/^@\d+$/u.test(query.label)) {
-    return result("resolved", "saved_alias", `${intro}${query.label}就是${canonical}。`);
-  }
-  const label = personPronoun.test(query.label) || !query.label || /^@\d+$/u.test(query.label) ? "这位" : query.label;
-  if (platformName && normalize(platformName) !== normalize(query.label)) return result("resolved", "verified_member", `${intro}${label}就是群里「${platformName}」那位。`);
-  if (canonical && label === "这位") return result("resolved", "verified_member", `${intro}这位是${canonical}。`);
-  if (platformName) return result("resolved", "verified_member", `${intro}${label}就是群里用「${platformName}」这个名字的成员。`);
-  return result("resolved", "known_identity_without_display", `${intro}${label}这个称呼能对上人，不过他的当前群名片暂时没取到。`, true);
+  return result("resolved", source, [userId], "verified_member", platformName
+    ? `${intro}这位是群里「${platformName}」（QQ ${userId}）。`
+    : `${intro}这位是当前群成员（QQ ${userId}）。`);
+}
+
+/** Never fall through to the language model when the real-time roster is unavailable. */
+export function memberIdentityDirectoryUnavailableResolution(query: MemberIdentityQuery): MemberIdentityResolution {
+  return {
+    kind: query.kind,
+    status: "unknown",
+    source: "directory",
+    targetIds: [],
+    reason: "member_directory_unavailable",
+    text: IDENTITY_DIRECTORY_UNAVAILABLE,
+    needsDirectory: false,
+    handled: true,
+  };
 }
 
 export interface IdentityCheck {

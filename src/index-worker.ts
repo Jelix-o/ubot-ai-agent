@@ -5,7 +5,7 @@ import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
 import { V3StateRepository } from "./services/v3-state-repository.js";
 import { imageIntentText, restoreImageIntentTarget } from "./services/image-intent-text.js";
-import { ImagePendingRequestRepository, type ImageIntentMaterialization } from "./services/image-pending-request-repository.js";
+import { ImagePendingRequestRepository, type ImageIntentMaterialization, type PendingImageRequest } from "./services/image-pending-request-repository.js";
 import type { IngressMessageRow } from "./shared/sqlite.js";
 import type { ImageIntentRoute } from "./services/image-intent-router-plugin.js";
 import type { NaturalImageIntentDetails } from "./services/natural-image-request.js";
@@ -105,6 +105,17 @@ type NaturalImageRoute = NaturalImageRouteBase & (
   | { kind: "chat" }
   | { kind: "pending" }
 );
+
+/**
+ * A deliberately tiny host-only continuation grammar for the one question
+ * "which avatar?".  The opaque excerpt is still materialized from the
+ * current canonical message; no member identity is persisted here.
+ */
+interface PendingAvatarTargetSupplement {
+  pending: PendingImageRequest;
+  previous: ImageIntentRouteRecord;
+  excerpt: string;
+}
 
 class ImageIntentRoutePendingError extends Error {
   constructor() {
@@ -684,6 +695,11 @@ export class WorkerApp {
     if (!this.options.requestUnderstandingRouter || message.text.trimStart().startsWith("#") || await this.options.botApp.isSystemCommand(message.text)) return false;
     if (this.options.requestUnderstandingRouter.isEnabled && !await this.options.requestUnderstandingRouter.isEnabled()) return false;
     if (await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) return false;
+    // A bare real @ or self word after the avatar-target clarification must
+    // bypass the general request-understanding model.  Otherwise a model can
+    // carry forward a stale opaque marker (or choose chat) before the image
+    // route sees this deterministic, same-member continuation.
+    if (this.pendingAvatarTargetSupplement(message)) return false;
     // Old durable decisions remain authoritative across the upgrade.
     if (this.imageIntentRoutes.getBySourceRow(message.id) && !this.requestIntents.get(message.id)) return false;
     const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
@@ -958,16 +974,22 @@ export class WorkerApp {
     canonical_segments_json?: string | null;
     has_at_bot?: number;
   }, options: { classify?: boolean; understanding?: RequestUnderstanding } = {}): Promise<NaturalImageRoute | undefined> {
-    if (!options.understanding && !message.text.trim() && parseImages(message.images_json).length === 0) return undefined;
+    const event = this.buildEvent(message);
+    const canonicalSegments = restoreCanonicalMessageSegments(message.canonical_segments_json);
+    const hostPendingAvatarTarget = this.pendingAvatarTargetSupplement(message);
+    // A host-approved bare target supplement is first routed through the
+    // intent lane and then handed off to the image lane.  Once the waiting
+    // row has been atomically completed, its durable route is the sole
+    // authority that keeps this exact inbound message eligible for readback.
+    const persisted = this.imageIntentRoutes.getBySourceRow(message.id);
+    if (!options.understanding && !hostPendingAvatarTarget && !message.text.trim() && parseImages(message.images_json).length === 0) return undefined;
     // Explicit #生图 / #改图 retain their established command path. They
     // must never spend an intent-classification request or inherit a model
     // choice from this optional natural-language plugin.
-    if (await this.isImageGenerationCommand(message.text) || await this.options.botApp.isSystemCommand(message.text) || await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) {
+    if (await this.isImageGenerationCommand(message.text) || await this.options.botApp.isSystemCommand(message.text) || await this.options.botApp.isLocallyRoutableRequest?.(event)) {
       return undefined;
     }
 
-    const event = this.buildEvent(message);
-    const canonicalSegments = restoreCanonicalMessageSegments(message.canonical_segments_json);
     const hasTrustedBotMention = Boolean(canonicalSegments?.some((segment) =>
       typeof segment !== "string" &&
       segment.type === "at" &&
@@ -987,7 +1009,8 @@ export class WorkerApp {
       message.group_id,
       message.reply_to,
     );
-    const hasPendingAuthorization = Boolean(options.understanding?.continuesPending && this.requestIntents.pending(message.group_id, message.user_id, (message as IngressMessageRow).created_at) && this.imagePendingRequests.get(message.id));
+    const hasPendingAuthorization = Boolean(hostPendingAvatarTarget || persisted?.materialization?.pendingSourceRowId !== undefined ||
+      (options.understanding?.continuesPending && this.requestIntents.pending(message.group_id, message.user_id, (message as IngressMessageRow).created_at) && this.imagePendingRequests.get(message.id)));
     if (!hasTrustedBotMention && !replyIsGeneratedImage && !hasPendingAuthorization) return undefined;
 
     const routingEnabled = this.options.botApp.isNaturalImageRoutingEnabled
@@ -1013,7 +1036,6 @@ export class WorkerApp {
       return { ...base, kind: "chat" };
     }
 
-    const persisted = this.imageIntentRoutes.getBySourceRow(message.id);
     if (persisted && persisted.status !== "classifying") {
       this.metrics.inc("image_intent_router_duplicate_reused");
       return this.routeFromPersistedImageIntent(persisted, base);
@@ -1055,14 +1077,21 @@ export class WorkerApp {
       return { ...base, kind: "pending" };
     }
 
-    const pending = hasTrustedBotMention || hasPendingAuthorization ? this.imagePendingRequests.get(message.id) : undefined;
-    const previous = pending ? this.imageIntentRoutes.getBySourceRow(pending.latestSourceRowId) : undefined;
+    const pending = hostPendingAvatarTarget?.pending ?? (hasTrustedBotMention || hasPendingAuthorization ? this.imagePendingRequests.get(message.id) : undefined);
+    const previous = hostPendingAvatarTarget?.previous ?? (pending ? this.imageIntentRoutes.getBySourceRow(pending.latestSourceRowId) : undefined);
     const previousSources = previous?.materialization?.sourceRowIds ?? (pending ? [pending.latestSourceRowId] : []);
     const pendingEvents = previousSources.map(id => this.imageSourceEvent(id, base)).filter(event => event !== undefined);
     const cancelled = Boolean(pending && /^(?:取消|算了|不用了|不要了|停止|取消生图|取消改图|取消图片请求)[。！!]?$/u.test(
       parseGroupMessage(event.message, this.options.botApp.getBotQq()).text.trim()));
     try {
-      const classified: ImageIntentRoute = cancelled ? { action: "chat", modelId: "host", model: "host" } : options.understanding ? {
+      const classified: ImageIntentRoute = cancelled ? { action: "chat", modelId: "host", model: "host" } : hostPendingAvatarTarget ? {
+        action: "avatar_edit",
+        avatarTarget: hostPendingAvatarTarget.excerpt,
+        missingFields: previous?.materialization?.missingFields.filter(field => field !== "target") ?? [],
+        continuesPending: true,
+        modelId: "host",
+        model: "host",
+      } : options.understanding ? {
         action: options.understanding.action as ImageIntentRoute["action"], ...imageDetailsFromUnderstanding(options.understanding),
         modelId: options.understanding.modelId, model: options.understanding.model,
       } : await this.backgroundLlmGate(async () => {
@@ -1210,6 +1239,25 @@ export class WorkerApp {
     if (!source || source.group_id !== String(base.event.group_id) || source.user_id !== String(base.event.user_id) ||
         this.sharedDb.isRetracted(source.group_id, source.msg_id) || !restoreCanonicalMessageSegments(source.canonical_segments_json)) return undefined;
     return this.buildEvent(source);
+  }
+
+  /**
+   * Finds only a live same-group/same-user avatar request that explicitly
+   * asked for a missing target.  It intentionally rejects a route which
+   * already had any target binding, so a later short message cannot replace
+   * or reinterpret a previous member selection.
+   */
+  private pendingAvatarTargetSupplement(message: { id: number; canonical_segments_json?: string | null }): PendingAvatarTargetSupplement | undefined {
+    const pending = this.imagePendingRequests.get(message.id);
+    if (!pending) return undefined;
+    const previous = this.imageIntentRoutes.getBySourceRow(pending.latestSourceRowId);
+    if (!isAwaitingUnboundAvatarTarget(previous)) return undefined;
+    const excerpt = standaloneAvatarTargetExcerpt(
+      restoreCanonicalMessageSegments(message.canonical_segments_json),
+      this.options.botApp.getBotQq(),
+      message.id,
+    );
+    return excerpt ? { pending, previous, excerpt } : undefined;
   }
 
   private findAvatarTargetSpan(
@@ -1892,7 +1940,7 @@ function isSafeAvatarTargetExcerpt(
   // This preserves flexible natural wording while keeping a model-selected
   // target tied to the source text it actually denotes.
   const hasTargetLead = !before.replace(/\[BOT_MENTION\]/gu, "").trim() ||
-    /(?:[\s，。！!？?、:：]|[用给把让将以拿为])\s*$/u.test(before);
+    /(?:[\s，。！!？?、:：]|[用给把让将以拿为和跟与及])\s*$/u.test(before);
   if (!hasTargetLead) return false;
   if (/^\s*(?:的\s*)?头像/u.test(after)) return true;
   // A pending avatar request that specifically lacks a target may be
@@ -1900,6 +1948,72 @@ function isSafeAvatarTargetExcerpt(
   // This exception is limited to that current follow-up source; old message
   // fragments cannot become a target merely because a later turn is pending.
   return allowStandaloneTarget && /^\s*(?:的\s*)?(?:[，。！!？?、:：]|$)/u.test(after);
+}
+
+function isAwaitingUnboundAvatarTarget(route: ImageIntentRouteRecord | undefined): route is ImageIntentRouteRecord & {
+  action: "avatar_edit";
+  materialization: ImageIntentMaterialization;
+} {
+  if (route?.status !== "classified" || route.action !== "avatar_edit" || !route.materialization) return false;
+  return route.materialization.missingFields.includes("target") && !route.materialization.target;
+}
+
+/**
+ * The only source forms that can satisfy a pending avatar target without a
+ * model decision.  A free-form `@name`, QQ in text, second member mention,
+ * image, or explanatory prose remains a normal message and cannot inherit a
+ * pending image action.
+ */
+function standaloneAvatarTargetExcerpt(
+  segments: NapcatGroupMessageEvent["message"] | undefined,
+  botQq: string,
+  sourceRowId: number,
+): string | undefined {
+  if (!Array.isArray(segments)) return undefined;
+  let botMentions = 0;
+  let memberMentions = 0;
+  const text: string[] = [];
+  for (const segment of segments) {
+    if (typeof segment === "string") {
+      text.push(segment);
+      continue;
+    }
+    if (segment.type === "at") {
+      const userId = String(segment.data?.qq ?? "").trim();
+      if (!userId) return undefined;
+      if (userId === botQq) botMentions += 1;
+      else memberMentions += 1;
+      continue;
+    }
+    if (segment.type === "text") {
+      text.push(String(segment.data?.text ?? ""));
+      continue;
+    }
+    // A quoted reply contributes no target text and is already subject to the
+    // normal same-group reply validation downstream.  Images and every other
+    // segment would make this more than a target-only supplement.
+    if (segment.type !== "reply") return undefined;
+  }
+  if (botMentions > 1 || memberMentions > 1) return undefined;
+
+  const display = imageIntentText(segments, botQq, sourceRowId);
+  const plainText = text.join("");
+  if (memberMentions === 1) {
+    if (!/^[\s，。！!？?、:：；;]*$/u.test(plainText)) return undefined;
+    const markers = [...display.targets.keys()].filter((token) =>
+      /^\[MEMBER_MENTION_(?:S\d+_)?\d+\]$/u.test(token),
+    );
+    return markers.length === 1 ? markers[0] : undefined;
+  }
+  if (memberMentions !== 0) return undefined;
+
+  const candidate = plainText.normalize("NFKC").trim().replace(/[，。！!？?、:：；;]+$/u, "").trim();
+  if (!/^(?:我|我的|我自己|我本人|本人|自己)$/u.test(candidate)) return undefined;
+  // Prevent text such as "我 自己" or a prefixed phrase from becoming a
+  // target under a loose normalization rule.
+  if (candidate.replace(/\s+/gu, "") !== candidate) return undefined;
+  const start = display.text.indexOf(candidate);
+  return start >= 0 && display.text.indexOf(candidate, start + candidate.length) < 0 ? candidate : undefined;
 }
 
 function participationDecisionFromRow(row: {

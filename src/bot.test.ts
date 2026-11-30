@@ -5046,7 +5046,13 @@ test("identity comparisons refresh real names and answer without a model, profil
   let refresh: boolean | undefined;
   transport.listGroupMembers = async (_groupId: string, options?: { refresh?: boolean }) => {
     refresh = options?.refresh;
-    return [{ user_id: 1418509802, card: "成都林心如", nickname: "☉_☉" }];
+    return [
+      { user_id: 1418509802, card: "成都林心如", nickname: "☉_☉" },
+      { user_id: 429462108, card: "悠米" },
+      { user_id: 2458031445, card: "外包仙人" },
+      { user_id: 30000, card: "甲某" },
+      { user_id: 30001, card: "乙某" },
+    ];
   };
   for (const [index, text] of ["鸡哥是不是成都林心如", "鸡哥是不是悠米", "同名是不是成都林心如"].entries()) {
     await app.handleGroupMessage(createEvent([{ type: "at", data: { qq: "12345" } }, { type: "text", data: { text } }], 1569671790, 67890, 9900 + index));
@@ -5091,7 +5097,7 @@ test("unmatched member comparison candidates resume normal chat after one direct
   let directoryReads = 0;
   transport.listGroupMembers = async () => {
     directoryReads++;
-    return [];
+    return [{ user_id: 1418509802, card: "鸡哥" }];
   };
   const groupConfigService = new FakeGroupConfigService([{
     groupId: "67890", currentSkillId: "assistant", allowedSkillIds: ["assistant"], switcherUserIds: [], liveChatUserIds: [],
