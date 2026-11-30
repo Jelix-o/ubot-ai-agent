@@ -323,7 +323,12 @@ Set-Content -LiteralPath $checksumPath -Value "$hash *$assetName" -Encoding ASCI
 $verifyDir = Join-Path $releaseRoot ".verify-$packageVersion-win-$PID"
 try {
   Invoke-UbotNode "scripts/validate-release-zip.mjs" $zipPath
-  Expand-Archive -LiteralPath $zipPath -DestinationPath $verifyDir -Force
+  # `Expand-Archive -Force` calls the three-argument ZipFile overload.  That
+  # overload is not available in the PowerShell/.NET combination currently
+  # used by GitHub's Windows runners.  $verifyDir is a new PID-scoped path, so
+  # the portable two-argument overload has the same intended semantics here.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $verifyDir)
   Push-Location $projectRoot
   try {
     Invoke-UbotNode "scripts/verify-release-source.mjs" $verifyDir
