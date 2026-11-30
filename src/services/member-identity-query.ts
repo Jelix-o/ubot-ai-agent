@@ -39,6 +39,13 @@ export interface MemberIdentityResolution {
 }
 
 const personPronoun = /^(?:他|她|这位|这人|这个人|这位群友)$/u;
+const WHO_QUESTION_PARTICLES = "(?:\\s*[吗嘛呢啊呀哇啦哦呐哈]){0,3}";
+const WHO_QUESTION_PUNCTUATION = /[?？。!！~～\s]+$/u;
+const trailingWhoParticles = new RegExp(`${WHO_QUESTION_PARTICLES}$`, "u");
+const namedWhoQuestion = new RegExp(
+  `^(?:请问|告诉我|说说|你知道|你还记得|知道|还记得)?(.{0,40}?)(?:是谁|是哪位|是哪个)${WHO_QUESTION_PARTICLES}$`,
+  "u",
+);
 const realTargetIds = (targets: AiInteractionTarget[], botQq: string) => [...new Set(targets
   .filter(target => target.source === "mention" || target.source === "reply")
   .flatMap(target => target.userId && target.userId !== botQq ? [target.userId] : []))];
@@ -66,8 +73,8 @@ function normalizeSingleMentionPronounShell(
 function normalizeDeicticImagePersonQuestion(text: string): string {
   return text.normalize("NFKC").trim()
     .replace(/^(?:(?:请问|请|麻烦(?:你)?|帮我|(?:你(?:帮我)?)?(?:看看|看下|看一下)|告诉我|说说|你知道)[，,：:\s]*)+/u, "")
-    .replace(/[?？。!！]+$/u, "")
-    .replace(/(?:吗|嘛|呢|啊|呀)$/u, "")
+    .replace(WHO_QUESTION_PUNCTUATION, "")
+    .replace(trailingWhoParticles, "")
     .replace(/\s+/gu, "");
 }
 
@@ -91,9 +98,9 @@ export function isDeicticImagePersonQuestion(text: string): boolean {
 }
 
 function identityLabel(text: string): { kind: "who" | "recognize"; label: string; groupScoped: boolean } | undefined {
-  const value = text.normalize("NFKC").trim().replace(/[?？。!！]+$/u, "").replace(/(?:吗|嘛|呢)$/u, "").trim();
-  const prefix = "(?:请问|告诉我|说说|你知道|你还记得|知道|还记得)?";
-  const who = value.match(new RegExp(`^${prefix}(.{0,40}?)(?:是谁|是哪位|是哪个)$`, "u"));
+  const question = text.normalize("NFKC").trim().replace(WHO_QUESTION_PUNCTUATION, "");
+  const value = question.replace(/(?:吗|嘛|呢)$/u, "").trim();
+  const who = question.match(namedWhoQuestion);
   const reverse = value.match(/^(?:请问)?谁是(.{1,40})$/u);
   const recognize = value.match(/^(?:你)?(?:认识|认得)(.{1,40})$/u);
   const label = (who?.[1] ?? reverse?.[1] ?? recognize?.[1])?.trim();

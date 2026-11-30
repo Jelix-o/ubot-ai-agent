@@ -33,7 +33,7 @@ const resolve = (text: string, targets: AiInteractionTarget[] = []) => resolveMe
 );
 
 test("directed who and recognize queries resolve every exact saved alias against the live roster", () => {
-  for (const text of ["甲哥是谁？", "谁是甲哥", "认识甲哥吗", "你认识甲哥吗？"]) {
+  for (const text of ["甲哥是谁？", "甲哥是谁啊", "甲哥是哪位 呀？！", "谁是甲哥", "认识甲哥吗", "你认识甲哥吗？"]) {
     const answer = resolve(text);
     assert.equal(answer.status, "resolved");
     assert.deepEqual(answer.targetIds, ["20001"]);
@@ -43,6 +43,9 @@ test("directed who and recognize queries resolve every exact saved alias against
   }
   assert.equal(resolve("甲哥是不是成员甲").reason, "same_qq");
   assert.equal(resolve("甲哥是不是成员甲").text, "是同一位群友，这两个称呼对应同一个 QQ。");
+  assert.equal(resolve("20001是谁啊").reason, "verified_member");
+  assert.equal(resolve("他是谁呀", mention).reason, "verified_member");
+  assert.equal(query("甲哥是谁啊我也不知道", [], true), undefined);
 });
 
 test("bare QQ and a current platform name require a trusted bot mention, real member @, or explicit group scope", () => {

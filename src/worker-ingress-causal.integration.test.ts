@@ -2370,6 +2370,30 @@ test("identity replay: unregistered names and public figures remain ordinary que
   assert.ok(f.ai.calls.every(call => (call.identityContext as AiIdentityContext | undefined)?.manualIdentities?.every(identity => identity.userIds.every(id => id === USER_ID))));
 });
 
+test("identity replay: colloquial who questions verify the saved alias and never append a fallback meme", async t => {
+  let memeClaims = 0;
+  const f = conversationReplay(t, { manualIdentities: replayIdentities }, false, undefined, undefined, { memeLibraryService: {
+    async selectBlacklistedAtImage() { return undefined; },
+    async claimNormalChatImage() {
+      memeClaims++;
+      return { reason: "sent_candidate", matchedTagIds: [], selection: { imageFile: "reaction.png", assetId: "reaction-asset" } };
+    },
+  } });
+  f.transport.listGroupMembers = async () => [{ user_id: Number(USER_ID), card: "成员甲" }];
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+
+  await u.run(f.add("甲别称是谁啊"));
+  assert.equal(u.inputs.length, 0, "a saved alias question should bypass the request model");
+  assert.equal(f.ai.calls.length, 0);
+  assert.deepEqual(identityOutbox(f).map(row => row.text), [`这位是群里「成员甲」（QQ ${USER_ID}）。`]);
+
+  f.ai.replies.push({ text: "这个名字在群里没对上。[[meme:happy]]" });
+  await u.run(f.add("陌生称呼是谁呀？"));
+  assert.equal(f.ai.calls.length, 1);
+  assert.equal(memeClaims, 0);
+  assert.deepEqual(f.db.db.prepare("SELECT kind FROM outbox ORDER BY id").all().map(row => row.kind), ["text", "text"]);
+});
+
 test("replay: first mention can evaluate prior discussion, including rate-limited background, without asking for context again", async t => {
   const f = conversationReplay(t);
   const a = f.add("我觉得熟练就不该紧张", "20002", { passive: true });

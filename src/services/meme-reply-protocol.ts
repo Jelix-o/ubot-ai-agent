@@ -1,3 +1,5 @@
+import { isDeicticImagePersonQuestion, isMemberIdentityQuerySyntax } from "./member-identity-query.js";
+
 /** Private reply metadata. Never persist or transmit these markers as chat text. */
 export function parseMemeReply(text: string): { text: string; memeTagId?: string } {
   const matches = [...text.matchAll(/\[\[meme:([^\]\r\n]*)\]\]/gi)];
@@ -40,5 +42,8 @@ export function normalizeMemeTagSelector(value: string): string | undefined {
 
 /** A conservative guard supplements the model's no-meme instruction. */
 export function allowsEntertainmentMeme(text: string): boolean {
-  return !text.trim().startsWith("#") && !/(?:不要|别|不许|禁止).{0,8}(?:表情|配图)|自杀|不想活|活不下去|自残|救命|救救我|报警|急救|抑郁|家暴|去世|葬礼|严重|生产故障|排查|事故|诊断|治疗|用药|诉讼|法律建议|投资建议|管理员|移出群|踢出群|禁言/.test(text);
+  return !text.trim().startsWith("#") &&
+    !isMemberIdentityQuerySyntax(text) &&
+    !isDeicticImagePersonQuestion(text) &&
+    !/(?:不要|别|不许|禁止).{0,8}(?:表情|配图)|自杀|不想活|活不下去|自残|救命|救救我|报警|急救|抑郁|家暴|去世|葬礼|严重|生产故障|排查|事故|诊断|治疗|用药|诉讼|法律建议|投资建议|管理员|移出群|踢出群|禁言/.test(text);
 }
