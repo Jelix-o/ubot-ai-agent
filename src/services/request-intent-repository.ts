@@ -118,6 +118,22 @@ export class RequestIntentRepository {
     }
     return result.reverse();
   }
+  recordMemberEvaluationOutcome(sourceRowId: number, waiting: boolean): void {
+    this.shared.db.prepare("UPDATE request_intent_routes SET result_json=json_set(result_json,'$.missingFields',json(?)) WHERE source_row_id=? AND execution_status='running' AND json_extract(result_json,'$.action')='member_evaluation'")
+      .run(waiting ? '["target"]' : "[]", sourceRowId);
+  }
+
+  quotedMemberEvaluation(message: IngressMessageRow, replyId: string): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+    if (this.shared.isRetracted(message.group_id, replyId)) return undefined;
+    const row = this.shared.db.prepare(`SELECT m.* FROM outbox o JOIN messages m ON m.id=o.request_source_row_id
+      WHERE o.group_id=? AND o.platform_message_id=? AND o.kind='text' AND o.status='sent'
+        AND o.sent_at BETWEEN ? AND ? AND m.group_id=o.group_id AND m.id<?
+      ORDER BY o.id DESC LIMIT 1`).get(message.group_id, replyId, message.created_at - PENDING_REQUEST_TTL_MS, message.created_at, message.id) as unknown as IngressMessageRow | undefined;
+    const result = row && this.get(row.id)?.result;
+    if (row && result?.action === "member_evaluation" && result.modelId === "host" && !this.shared.isRetracted(row.group_id, row.msg_id)) return { row, result };
+    return undefined;
+  }
+
   consume(sourceRowId: number, evidenceIds: number[]): void {
     for (const evidenceId of evidenceIds) if (evidenceId !== sourceRowId) this.shared.db.prepare("INSERT OR IGNORE INTO request_intent_evidence(source_row_id,evidence_row_id) VALUES(?,?)").run(sourceRowId, evidenceId);
   }

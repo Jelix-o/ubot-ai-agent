@@ -1823,6 +1823,7 @@ export class SharedDb {
     groupId: string;
     beforeSourceRowId: number;
     sinceMs: number;
+    targetUserId?: string;
     excludedUserIds?: string[];
     limit?: number;
   }): RecentGroupEvidenceRow[] {
@@ -1836,6 +1837,7 @@ export class SharedDb {
       beforeSourceRowId: args.beforeSourceRowId,
       beforeOccurredAt: source.created_at,
       sinceMs: args.sinceMs,
+      targetUserId: args.targetUserId,
       excludedUserIds: args.excludedUserIds,
       limit: Math.max(1, Math.min(30, args.limit ?? 30)),
     });
@@ -1875,6 +1877,7 @@ export class SharedDb {
     beforeOccurredAt: number;
     memberBeforeOccurredAt?: number;
     sinceMs: number;
+    targetUserId?: string;
     excludedUserIds?: string[];
     limit: number;
   }): RecentGroupEvidenceRow[] {
@@ -1896,6 +1899,7 @@ export class SharedDb {
             AND id < ?
             AND created_at >= ?
             ${memberTimeUpperBoundClause}
+            ${args.targetUserId ? "AND user_id = ?" : ""}
             AND is_bot_msg = 0
             AND (processable = 1 OR drop_reason = 'rate_limited')
             AND (text = '' OR ltrim(text) NOT LIKE '#%')
@@ -1913,13 +1917,14 @@ export class SharedDb {
         args.beforeSourceRowId,
         args.sinceMs,
         ...(args.memberBeforeOccurredAt === undefined ? [] : [args.memberBeforeOccurredAt]),
+        ...(args.targetUserId ? [args.targetUserId] : []),
         ...excluded,
         args.limit,
       ) as unknown as RecentGroupEvidenceRow[];
     // Bot replies may quote a member verbatim, but outbox records do not carry
     // the quoted speaker's provenance. When any member is excluded, omit bot
     // text rather than risking a reintroduction of opted-out content.
-    const botRows = excluded.length === 0
+    const botRows = !args.targetUserId && excluded.length === 0
       ? this.db
         .prepare(
           `SELECT 'bot' AS role, platform_message_id AS message_id, NULL AS user_id, text, '[]' AS images_json,

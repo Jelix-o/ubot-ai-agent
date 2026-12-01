@@ -212,6 +212,12 @@ export class WorkerTransport implements MessageTransport {
       : Promise.resolve(images.filter((image) => Boolean(image.url)));
   }
 
+  listGroupMembersStrict(groupId: string, options?: { refresh?: boolean }): Promise<NapcatGroupMember[]> {
+    const read = this.readTransport?.listGroupMembersStrict ?? this.readTransport?.listGroupMembers;
+    if (!read) return Promise.reject(new Error("identity_directory_unavailable"));
+    return read.call(this.readTransport, groupId, options);
+  }
+
   listGroupMembers?(groupId: string, options?: { refresh?: boolean }): Promise<NapcatGroupMember[]> {
     return this.readTransport?.listGroupMembers
       ? this.readTransport.listGroupMembers(groupId, options)

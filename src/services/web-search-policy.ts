@@ -9,8 +9,26 @@ export interface WebQueryPlan {
 
 export const normalizeSearchText = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 
+const rosterQuestionPattern = /^(?:请|帮我|请帮我)?(?:查(?:一?下)?|搜(?:索|一?下)?|核实(?:一下)?|请问)?\s*([^,，?？。\n]{2,50}?)(?:的)?\s*(?:是(?:哪[一二两三四五六七八九十\d]+(?:个|位|人|只))|(?:有|包括|包含|分别是|由)(?:哪些人|哪些成员|哪几[个位人]|谁)|(?:成员|阵容|名单)(?:有哪些|是谁|是什么|有谁)?)[？?。！!\s]*$/u;
+
+export function rosterLookupSubject(question: string): string | undefined {
+  return rosterQuestionPattern.exec(question.trim())?.[1]?.trim();
+}
+
+export function hasRosterListing(item: WebSearchCandidate, question: string): boolean {
+  const count = /哪([一二两三四五六七八九十]|\d+)(?:个|位|人|只)/u.exec(question)?.[1];
+  const minimum = count ? Number(count) || ("一二三四五六七八九十".indexOf(count === "两" ? "二" : count) + 1) : 2;
+  const text = item.title + " " + item.content;
+  const lists = text.matchAll(/(?:成员|阵容|名单)(?:分别)?\s*(?:如下[：:]?|包括|包含|由|是|为|[：:])\s*([^。！？!?\n]{3,180})/gu);
+  for (const match of lists) {
+    const entries = match[1]!.split(/(?:、|，|,|和|与)/u).map(part => normalizeSearchText(part)).filter(part => part.length > 0 && part.length <= 24);
+    if (new Set(entries).size >= minimum) return true;
+  }
+  return false;
+}
+
 export function inferLookupSubject(text: string): string | undefined {
-  return (text.match(/《([^》\n]{2,100})》/u)?.[1] ??
+  return rosterLookupSubject(text) ?? (text.match(/《([^》\n]{2,100})》/u)?.[1] ??
     text.match(/^\s*(.{2,100}?)(?:中|里)(?=\s|的)/u)?.[1])?.trim();
 }
 
@@ -25,7 +43,9 @@ export function planWebQueries(text: string, semantic: WebQueryPlan = {}): WebQu
   const query = primary && matches(primary) ? primary : text.trim().slice(0, 240);
   const topic = /剧情|结局|主线|战役/u.test(text) ? "剧情" : /版本|更新/u.test(text) ? "版本" : /参数|性能|支持/u.test(text) ? "规格" : /发售|发布|上市/u.test(text) ? "发布" : "";
   const aliases = (semantic.lookupAliases ?? []).filter((s): s is string => typeof s === "string" && s.trim().length >= 2).slice(0, 3).map(s => s.trim().slice(0, 100));
-  const alternatives = [...(Array.isArray(semantic.lookupFallbackQueries) ? semantic.lookupFallbackQueries : []),
+  const rosterSubject = rosterLookupSubject(text);
+  const alternatives = [...(rosterSubject ? [`${rosterSubject} 成员 阵容 名单`, `${rosterSubject} 主播 官方 介绍`] : []),
+    ...(Array.isArray(semantic.lookupFallbackQueries) ? semantic.lookupFallbackQueries : []),
     ...(subject ? [topic ? `${subject} ${topic}` : subject, subject] : [compactSearchQuery(text)])];
   const seen = new Set([normalizeSearchText(query)]);
   const fallback: string[] = [];

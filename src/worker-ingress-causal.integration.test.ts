@@ -35,6 +35,7 @@ import type {
   NapcatGroupMessageEvent,
   SkillDefinition,
   MessageImageInput,
+  MessageSegment,
 } from "./types.js";
 import { WorkerTransport } from "./worker-transport.js";
 import type { BtSearchRuntime } from "./services/bt-search-service.js";
@@ -2256,6 +2257,57 @@ const replayIdentities = [
   { userIds: ["20002"], names: ["成员乙", "乙别称", "重名"] },
   { userIds: ["20003"], names: ["成员丙", "重名"] },
 ];
+test("unified replay: member clarifications accept scoped replies and member-only mentions before vision", async t => {
+  const f = conversationReplay(t, {
+    manualIdentities: [{ userIds: ["20002"], names: ["成员甲", "小北风"] }],
+  });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [
+    { user_id: 20001, card: "提问者" }, { user_id: 20002, card: "甲" },
+    { user_id: 20003, card: "乙" }, { user_id: 20004, card: "另一位提问者" },
+  ]);
+  const u = unifiedReplay(t, f, () => { throw new Error("member turns are host-routed"); });
+  for (const text of ["我测试了第一套配置", "我又对比了第二套配置"]) f.add(text, "20002", { passive: true });
+  for (const text of ["周末我做了烤面包", "今天分享一下烘焙步骤"]) f.add(text, "20003", { passive: true });
+
+  const initial = f.add("请问一下群里的北风是谁，他有什么样的性格", USER_ID);
+  await u.run(initial);
+  assert.match(identityOutbox(f).at(-1)!.text, /你说的是小北风吗/);
+  f.ack();
+  const clarification = `receipt-${identityOutbox(f).at(-1)!.id}`;
+  const askWithAlias = f.add("小北风", USER_ID, { replyToMessageId: clarification });
+  await u.run(askWithAlias);
+  assert.match(identityOutbox(f).at(-1)!.text, /成员甲/);
+  const identityA = f.identity();
+  assert.equal(identityA.recentGroupEvidenceTargetUserId, "20002");
+  assert.ok(identityA.recentGroupEvidence?.every(row => row.userId === "20002"));
+  f.ack();
+  const result = `receipt-${identityOutbox(f).at(-1)!.id}`;
+
+  const unknown = f.add("陌生外号", "20004", { replyToMessageId: clarification });
+  await u.run(unknown);
+  assert.match(identityOutbox(f).at(-1)!.text, /没对上.*@/);
+  const repo = (u.worker as any).requestIntents as RequestIntentRepository;
+  assert.equal(repo.pending(GROUP_ID, "20004", unknown.input.nowMs)?.result.action, "member_evaluation");
+  f.add("", USER_ID, { image: true, passive: true });
+  const switchTarget = f.add("@20003", USER_ID, { replyToMessageId: result });
+  (switchTarget.event.message as MessageSegment[]).splice(-1, 1, { type: "at", data: { qq: "20003" } });
+  await u.run(switchTarget);
+  assert.match(identityOutbox(f).at(-1)!.text, /「乙」/);
+  assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20003");
+  assert.equal(f.ai.calls.at(-1)?.images?.length ?? 0, 0);
+  assert.equal(repo.pending(GROUP_ID, "20004", switchTarget.input.nowMs)?.result.action, "member_evaluation");
+
+  const loneMention = f.add("@20003");
+  (loneMention.event.message as MessageSegment[]).splice(-1, 1, { type: "at", data: { qq: "20003" } });
+  await u.run(loneMention);
+  assert.match(identityOutbox(f).at(-1)!.text, /想了解这位群友什么/);
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE kind!='text'").get()?.count, 0);
+  const fragment = f.add("请问最爱玩解谜游戏的直播间是");
+  await u.run(fragment);
+  assert.match(identityOutbox(f).at(-1)!.text, /哪个直播梗/);
+  assert.equal(u.inputs.length, 0);
+});
+
 const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.prepare("SELECT id, text, status, reply_to FROM outbox ORDER BY id").all() as Array<{ id: number; text: string; status: string; reply_to: string }>;
 
 test("identity replay: saved who queries skip topic/reply models and all profile reads, then publish through outbox", async t => {

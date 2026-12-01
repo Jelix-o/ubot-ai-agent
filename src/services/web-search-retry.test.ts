@@ -63,6 +63,28 @@ test("unrelated results exhaust at most three queries and the answer prompt repo
   assert.doesNotMatch(prompt, /Say the source is temporarily unavailable/);
 });
 
+test("roster searches continue past clips and keep only verified roster claims in scope", async t => {
+  for (const complete of [true, false]) await t.test(complete ? "full list" : "clips only", async () => {
+    const queries: string[] = [];
+    const clip = { title: "星港四人组切片", url: "https://example.test/clip", content: "成员甲与成员乙连麦" };
+    const roster = { title: "星港四人组官方介绍", url: "https://example.test/official", content: "成员是飞鸟、远帆、青枝和云谷。" };
+    const service = new RealtimeLookupService({
+      resolveDns: async () => [{ address: "93.184.216.34" }],
+      fetch: async input => {
+        const url = new URL(input);
+        if (url.hostname !== "127.0.0.1") return new Response("");
+        queries.push(url.searchParams.get("q")!);
+        return Response.json({ results: complete && queries.length === 2 ? [roster] : [clip] });
+      },
+    });
+    const question = "查一下星港四人组是哪四位";
+    const result = await service.lookup({ text: question, question, intent: "web" });
+    assert.deepEqual(queries, complete ? [question, "星港四人组 成员 阵容 名单"] : [question, "星港四人组 成员 阵容 名单", "星港四人组 主播 官方 介绍"]);
+    assert.equal(result?.sources[0]?.url, complete ? roster.url : clip.url);
+    assert.match(result?.promptContext ?? "", /does not establish membership/);
+  });
+});
+
 test("a shared deadline cancels stalled web lookups within the total budget", async () => {
   const start = Date.now();
   const service = new RealtimeLookupService({ webBudgetMs: 40, fetch: async (_url, init) => new Promise((_resolve, reject) => {

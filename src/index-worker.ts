@@ -1,6 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
+import { isIncompleteLivestreamQuestion, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, structuredRequestText } from "./services/member-evaluation-request.js";
 import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
@@ -704,7 +705,6 @@ export class WorkerApp {
   private async canUnderstandRequest(message: IngressMessageRow): Promise<boolean> {
     if (!this.options.requestUnderstandingRouter || message.text.trimStart().startsWith("#") || await this.options.botApp.isSystemCommand(message.text)) return false;
     if (this.options.requestUnderstandingRouter.isEnabled && !await this.options.requestUnderstandingRouter.isEnabled()) return false;
-    if (await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) return false;
     // A bare real @ or self word after the avatar-target clarification must
     // bypass the general request-understanding model.  Otherwise a model can
     // carry forward a stale opaque marker (or choose chat) before the image
@@ -717,7 +717,15 @@ export class WorkerApp {
     const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
     const realAt = segments?.some(segment => typeof segment !== "string" && segment.type === "at" && String(segment.data?.qq) === this.options.botApp.getBotQq());
     const reply = segments?.some(segment => typeof segment !== "string" && segment.type === "reply" && String(segment.data?.id) === message.reply_to);
-    if (!realAt && !(reply && this.sharedDb.isKnownBotMessage(message.group_id, message.reply_to)) && !this.requestIntents.pending(message.group_id, message.user_id, message.created_at)) return false;
+    const text = segments ? structuredRequestText(segments) : "";
+    const pending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
+    if (!realAt && !(reply && this.sharedDb.isKnownBotMessage(message.group_id, message.reply_to))) {
+      if (!pending) return false;
+      if (pending.result.action === "member_evaluation" && (!segments || !(memberEvaluationSupplement(text) || (reply && !text) || isPendingCancellation(text)))) return false;
+    }
+    const parsed = segments ? parseGroupMessage(segments, this.options.botApp.getBotQq()) : undefined;
+    if (!(segments && memberEvaluationLabel(text, Boolean(parsed?.verifiedMentionUserIds.length || parsed?.replyMessageId)) !== undefined) &&
+        await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) return false;
     if (/^(?:你好|嗨|在吗|早|晚安|谢谢|好的)[!！?？。\s]*$/u.test(message.text.trim())) return false;
     return (await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message))).allowed;
   }
@@ -762,24 +770,55 @@ export class WorkerApp {
     for (const { row } of lookupHistory) if (!rows.some(item => item.id === row.id)) rows.push(row);
     rows.sort((a,b) => a.id-b.id);
     const offered = saved?.result ? rows.filter(row => saved.result!.sourceRowIds.includes(row.id)) : rows.slice(-12);
+    const classificationPending = pending?.result.action !== "member_evaluation" ? pending?.result : undefined;
+    const pendingForValidation = classificationPending ?? (saved?.result?.continuesPending ? pending?.result ?? saved.result : undefined);
     const input: RequestUnderstandingInput = {
       sourceRowId: message.id, sanitizedText: sourceText(message),
       facts: { hasTrustedBotMention: parsed.hasAtBot, hasTrustedReply: Boolean(parsed.replyMessageId), replyIsGeneratedImage: this.isAvailableGeneratedImageReply(message.group_id, parsed.replyMessageId), attachmentCount: parseImages(message.images_json).length },
       candidates: offered.map(row => ({ id: row.id, text: sourceText(row).slice(0, 500), attachmentCount: parseImages(row.images_json).length, ...(lookupHistory.some(item => item.row.id === row.id) ? { readOnly: true, assistantReply: policy.excludedUserIds.length ? undefined : lookupHistory.find(item => item.row.id === row.id)?.assistantReply } : {}), ...(row.msg_id === parsed.replyMessageId ? { quoted: true } : {}) })),
-      ...(pending || saved?.result?.continuesPending ? { pendingRequest: { action: (pending?.result ?? saved!.result!).action, missingFields: (pending?.result ?? saved!.result!).missingFields, sourceRowIds: (pending?.result ?? saved!.result!).sourceRowIds } } : {}),
+      ...(pendingForValidation ? { pendingRequest: { action: pendingForValidation.action, missingFields: pendingForValidation.missingFields, sourceRowIds: pendingForValidation.sourceRowIds } } : {}),
     };
     if (saved?.result) {
       const { modelId, model, fallbackUsed, unavailable, ...decision } = saved.result;
-      try { return retainQuotedSummaryContext({ ...validateRequestUnderstanding(decision, input), modelId, model, fallbackUsed, unavailable }, input); }
+      try { return retainQuotedSummaryContext({ ...validateRequestUnderstanding(decision, input, modelId === "host"), modelId, model, fallbackUsed, unavailable }, input); }
       catch {
         logWarn("Request intent failed.", { sourceRowId: message.id, stage: "result_validation", errorCode: "request_intent_saved_result_invalid" });
         return { action: "clarify", relation: "new", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host", unavailable: true };
       }
     }
+    const canonical = restoreCanonicalMessageSegments(message.canonical_segments_json);
+    const plainText = canonical ? structuredRequestText(canonical) : message.text.trim();
+    const trustedMemberMentions = canonical ? parsed.verifiedMentionUserIds : [];
+    const targetOnly = Boolean(trustedMemberMentions.length) && !plainText && !input.facts.attachmentCount;
+    const evaluationLabel = !input.facts.attachmentCount && canonical && (parsed.hasAtBot || parsed.replyMessageId)
+      ? memberEvaluationLabel(plainText, Boolean(trustedMemberMentions.length || parsed.replyMessageId)) : undefined;
+    const quotedEvaluation = policy.includeRecent && parsed.replyMessageId
+      ? this.requestIntents.quotedMemberEvaluation(message, parsed.replyMessageId) : undefined;
+    const pendingEvaluation = policy.includeRecent && pending?.result.action === "member_evaluation" ? pending : undefined;
+    const supplement = Boolean(canonical && !input.facts.attachmentCount && (targetOnly || memberEvaluationSupplement(plainText) ||
+      (!plainText && parsed.replyMessageId && !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId))));
+    const evaluationAnchor = supplement && (quotedEvaluation && (quotedEvaluation.result.missingFields.length || targetOnly)
+      ? quotedEvaluation.row.id
+      : !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId) ? pendingEvaluation?.sourceRowId : undefined);
+    const evaluationAnchorRow = evaluationAnchor
+      ? quotedEvaluation?.row.id === evaluationAnchor ? quotedEvaluation.row
+        : this.sharedDb.db.prepare("SELECT * FROM messages WHERE id=? AND group_id=?").get(evaluationAnchor, message.group_id) as unknown as IngressMessageRow | undefined
+      : undefined;
+    const allowedEvaluationAnchor = evaluationAnchorRow && !policy.excludedUserIds.includes(evaluationAnchorRow.user_id);
+    const quoteTextRow = canonical && parsed.replyMessageId ? offered.find(row => row.msg_id === parsed.replyMessageId && row.text.trim() && !parseImages(row.images_json).length) : undefined;
+    const host = { sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" } satisfies Pick<RequestUnderstanding, "sourceRowIds" | "missingFields" | "modelId" | "model">;
     let result: RequestUnderstanding;
-    if (!message.text.trim() && !input.facts.attachmentCount && !input.candidates.length) {
+    if (evaluationLabel !== undefined || allowedEvaluationAnchor) {
+      result = { ...host, action: "member_evaluation", relation: allowedEvaluationAnchor ? "supplement" : "new",
+        sourceRowIds: allowedEvaluationAnchor ? [evaluationAnchorRow.id, message.id] : host.sourceRowIds };
+    } else if (targetOnly || (canonical && parsed.hasAtBot && isIncompleteLivestreamQuestion(plainText))) {
+      result = { ...host, action: "chat", relation: "new" };
+    } else if (canonical && parsed.hasAtBot && !plainText && !input.facts.attachmentCount &&
+        quoteTextRow) {
+      result = { ...host, action: "chat", relation: "follow_up", sourceRowIds: [quoteTextRow.id, message.id] };
+    } else if (!message.text.trim() && !input.facts.attachmentCount && !input.candidates.length) {
       result = { action: "chat", relation: "new", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" };
-    } else if (/^(?:取消|算了|不用了|不要了)[。！!]?$/u.test(message.text.trim()) && pending) {
+    } else if (isPendingCancellation(message.text.trim()) && pending) {
       result = { action: "chat", relation: "supplement", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host", input: message.text.trim(), continuesPending: true };
     } else if (isNonExecutingRequest(message.text)) {
       result = { action: "chat", relation: "new", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" };
@@ -810,7 +849,7 @@ export class WorkerApp {
     const explicitOpinions = explicitSelfFollowUp ? opinionContextCandidates(input) : [];
     if (explicitSelfFollowUp && !parsed.replyMessageId && !input.facts.attachmentCount && explicitOpinions.length !== 1 && !result.opinionAnchorRowId) {
       result = { action: "clarify", relation: "follow_up", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" };
-    } else {
+    } else if (result.action !== "member_evaluation" && !targetOnly) {
       result = retainRequestContext(result, input);
     }
     // A new independent question cannot inherit old text merely because it was offered.
@@ -875,13 +914,13 @@ export class WorkerApp {
       sourceRowId: message.id, groupId: message.group_id, userId: message.user_id, sourceMessageId: message.msg_id,
       replyToMessageId: message.reply_to ?? undefined, text: message.text, hasImages: parseImages(message.images_json).length > 0, nowMs: message.created_at,
     }, undefined, understanding) : undefined;
-    const key = conversation && route ? `${message.group_id}:${route.branchId}` : `${message.group_id}:${imageAction ? "image" : `request-${understanding.action}`}:${message.user_id}`;
+    const key = understanding.action === "member_evaluation" ? `${message.group_id}:request-intent:${message.user_id}` : conversation && route ? `${message.group_id}:${route.branchId}` : `${message.group_id}:${imageAction ? "image" : `request-${understanding.action}`}:${message.user_id}`;
     if (currentKey !== key) { await handoff(key); return; }
     const evidence = understanding.sourceRowIds.filter(id => id !== message.id).map(id => this.sharedDb.db.prepare("SELECT * FROM messages WHERE id=? AND group_id=? AND id<?").get(id, message.group_id, message.id) as unknown as IngressMessageRow | undefined);
     const policy = await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message));
     if (evidence.some(row => !row || policy.excludedUserIds.includes(row.user_id) || this.sharedDb.isRetracted(row.group_id, row.msg_id))) {
       this.requestFeedback.fail(message.id);
-      await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), "刚才那条内容现在读不到了，重新发一下图片或引用对应消息？"); await done(); return;
+      await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), understanding.action === "member_evaluation" ? "这条人物问题已经读不到了，重新问一下或 @ 那位群友？" : "刚才那条内容现在读不到了，重新发一下图片或引用对应消息？"); await done(); return;
     }
     const sourceText = [...evidence.filter(row => row?.user_id === message.user_id).map(row => row!.text), message.text].filter(Boolean).join("\n");
     if (route && this.contextRepository.hasAssistantReplyForTurn(route.branchId, route.turnId)) { await done(); return; }
@@ -894,7 +933,7 @@ export class WorkerApp {
       this.requestFeedback.fail(message.id); await done(); return;
     }
     if (!policy.allowed) { await done(); return; }
-    const cancellation = understanding.modelId === "host" && /^(?:取消|算了|不用了|不要了)[。！!]?$/u.test(message.text.trim()) && this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
+    const cancellation = understanding.modelId === "host" && isPendingCancellation(message.text.trim()) && this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
     const fenced = !imageAction && !conversation || Boolean(cancellation) || (!message.text.trim() && !sourceText.trim() && understanding.action === "chat");
     if (fenced) {
       const execution = this.requestIntents.beginExecution(message.id);
@@ -935,14 +974,24 @@ export class WorkerApp {
           if (!waiting) await this.trackAssistedRequest(message, "image");
           await this.options.botApp.handleGroupMessage(natural.event, controller.signal, undefined, { imageRequestSourceRowId: message.id, naturalImageRequest: natural.request, naturalImageRoutingDecided: true, hasTrustedBotMention: natural.hasTrustedBotMention, hasTrustedReply: natural.hasTrustedReply, replyIsGeneratedImage: natural.replyIsGeneratedImage });
         }
+      } else if (understanding.action === "member_evaluation") {
+        waiting = await this.options.botApp.handleMemberEvaluation(this.buildEvent(message), message.id, understanding.relation === "supplement", controller.signal) === "waiting";
+        this.requestIntents.recordMemberEvaluationOutcome(message.id, waiting);
       } else if (conversation) {
-        if (!message.text.trim() && !parseImages(message.images_json).length && !sourceText.trim() && understanding.action !== "vision") {
+        const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
+        const plain = segments ? structuredRequestText(segments) : message.text.trim();
+        const parsed = segments ? parseGroupMessage(segments, this.options.botApp.getBotQq()) : undefined;
+        if (understanding.modelId === "host" && understanding.action === "chat" && !plain && parsed?.verifiedMentionUserIds.length && !parsed.images.length) {
+          await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), "你想了解这位群友什么？");
+        } else if (understanding.modelId === "host" && understanding.action === "chat" && isIncompleteLivestreamQuestion(plain)) {
+          await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), "你说的是哪个直播梗？给我个主播或平台线索，我就能接着聊。");
+        } else if (!message.text.trim() && !parseImages(message.images_json).length && !sourceText.trim() && understanding.action !== "vision") {
           await this.options.botApp.replyToUnderstoodRequest(this.buildEvent(message), "在，想让我看看什么？");
         } else {
           await this.trackAssistedRequest(message, "conversation");
           if (route) this.contextRepository.orchestration.setTaskStatus(message.id, "running");
           const event = this.buildEvent(message);
-          const effective = !message.text.trim() ? { ...event, message: [...(Array.isArray(event.message) ? event.message : []), { type: "text" as const, data: { text: `请结合我刚发的内容回应：\n${sourceText || "[图片消息]"}` } }] } : event;
+          const effective = !message.text.trim() ? { ...event, message: [...(Array.isArray(event.message) ? event.message : []), { type: "text" as const, data: { text: understanding.action === "chat" && parsed?.replyMessageId ? "回应我引用的内容。" : `请结合我刚发的内容回应：\n${sourceText || "[图片消息]"}` } }] } : event;
           await this.options.botApp.handleGroupMessage(effective, controller.signal, route, { naturalImageRoutingDecided: true, allowReplyWithoutMention: true, requestUnderstanding: understanding });
           if (route) this.contextRepository.orchestration.setTaskStatus(message.id, "awaiting_delivery");
         }
@@ -953,11 +1002,14 @@ export class WorkerApp {
       }
       });
       const previousPending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
-      waiting = this.requestIntents.settle(
-        message.group_id, message.user_id, message.id, waiting, message.created_at, imageAction ? Date.now() : undefined,
-      ) && waiting;
-      if (previousPending && previousPending.sourceRowId < message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
-      if (!waiting) this.requestIntents.consume(message.id, understanding.sourceRowIds);
+      const preserveMemberWait = previousPending?.result.action === "member_evaluation" && understanding.action !== "member_evaluation" && !waiting && !cancellation;
+      if (!preserveMemberWait) {
+        waiting = this.requestIntents.settle(
+          message.group_id, message.user_id, message.id, waiting, message.created_at, imageAction ? Date.now() : undefined,
+        ) && waiting;
+        if (previousPending && previousPending.sourceRowId < message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
+      }
+      if (!waiting) this.requestIntents.consume(message.id, understanding.action === "member_evaluation" ? [message.id] : understanding.sourceRowIds);
       this.requestFeedback.finish(message.id);
       if (waiting) this.requestFeedback.wait(message.id);
       if (fenced) this.requestIntents.finishExecution(message.id);
@@ -1912,6 +1964,7 @@ export async function main(): Promise<void> {
     const transport = new WorkerTransport(sharedDb, {
       resolveImageInputs: (images) => readClient.resolveImages(images),
       listGroupMembers: (groupId, options) => readClient.listGroupMembers(groupId, options),
+      listGroupMembersStrict: (groupId, options) => readClient.listGroupMembersStrict(groupId, options),
       listGroups: () => readClient.listGroups(),
       resolveMentionTargets: (groupId, candidates) => readClient.resolveMentionTargets(groupId, candidates),
       resolveMemberIdentities: (groupId, candidates) => readClient.resolveMemberIdentities(groupId, candidates),

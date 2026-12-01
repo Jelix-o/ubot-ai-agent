@@ -5,6 +5,7 @@ export interface RecentGroupEvidenceQuery {
   groupId: string;
   beforeSourceRowId: number;
   sinceMs: number;
+  targetUserId?: string;
   excludedUserIds?: string[];
   limit?: number;
 }

@@ -1,7 +1,8 @@
 import type { ImageIntentDetails, ImageIntentRouterInput } from "./image-intent-router-plugin.js";
 import { hasInlineSummaryContent, isQuotedContentSummaryRequest } from "../utils/chat-summary-request.js";
 
-export const REQUEST_ACTIONS = ["chat", "vision", "generate", "edit", "avatar_edit", "web_lookup", "knowledge_lookup", "bt_search", "html_preview", "reminder", "chat_summary", "chat_ranking", "speech", "song", "request_status", "clarify"] as const;
+export const REQUEST_ACTIONS = ["chat", "vision", "generate", "edit", "avatar_edit", "web_lookup", "knowledge_lookup", "bt_search", "html_preview", "reminder", "chat_summary", "chat_ranking", "speech", "song", "request_status", "clarify", "member_evaluation"] as const;
+const MODEL_REQUEST_ACTIONS = REQUEST_ACTIONS.filter(action => action !== "member_evaluation");
 export type RequestAction = typeof REQUEST_ACTIONS[number];
 export const REQUEST_MISSING_FIELDS = ["target", "instruction", "reference", "time", "content", "query", "period"] as const;
 export type RequestMissingField = typeof REQUEST_MISSING_FIELDS[number];
@@ -175,7 +176,7 @@ export function requestUnderstandingToolDefinition() {
       type: "object", additionalProperties: false,
       required: ["action", "relation", "sourceRowIds", "missingFields"],
       properties: {
-        action: { type: "string", enum: REQUEST_ACTIONS },
+        action: { type: "string", enum: MODEL_REQUEST_ACTIONS },
         relation: { type: "string", enum: ["new", "follow_up", "supplement"] },
         sourceRowIds: { type: "array", items: { type: "integer" }, maxItems: 12 },
         mediaSourceRowId: { type: "integer" },
@@ -191,11 +192,11 @@ export function requestUnderstandingToolDefinition() {
 }
 
 /** Reject unknown fields, invented evidence, and rewritten execution arguments. */
-export function validateRequestUnderstanding(value: unknown, input: RequestUnderstandingInput): Omit<RequestUnderstanding, "modelId" | "model"> {
+export function validateRequestUnderstanding(value: unknown, input: RequestUnderstandingInput, hostDecision = false): Omit<RequestUnderstanding, "modelId" | "model"> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request_intent_invalid_response");
   const item = value as Record<string, unknown>;
   const allowed = new Set(["action", "relation", "sourceRowIds", "mediaSourceRowId", "mediaSourceRowIds", "opinionAnchorRowId", "missingFields", "input", "time", "content", "avatarTarget", "period", "continuesPending"]);
-  if (Object.keys(item).some(key => !allowed.has(key)) || !REQUEST_ACTIONS.includes(item.action as RequestAction) ||
+  if (Object.keys(item).some(key => !allowed.has(key)) || !REQUEST_ACTIONS.includes(item.action as RequestAction) || (item.action === "member_evaluation" && !hostDecision) ||
       !["new", "follow_up", "supplement"].includes(String(item.relation)) ||
       !Array.isArray(item.sourceRowIds) || item.sourceRowIds.length > 12 ||
       !Array.isArray(item.missingFields) || item.missingFields.length > 7 ||

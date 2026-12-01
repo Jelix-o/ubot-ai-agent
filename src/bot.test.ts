@@ -5442,11 +5442,14 @@ test("work questions without freshness keywords reach web lookup and inject its 
     groupId: "67890", currentSkillId: "assistant", allowedSkillIds: ["assistant"],
     switcherUserIds: [], liveChatUserIds: [], onlineLookupEnabled: true,
   }]);
-  const { app, aiService } = createApp({ groupConfigService, realtimeLookupService,
+  const memeLibraryService = new FakeMemeLibraryService({ claimedImageFile: "base64://must-not-send" });
+  const { app, aiService, transport } = createApp({ groupConfigService, realtimeLookupService, memeLibraryService,
     systemSettingsStore: new FakeSystemSettingsStore([], [], [], {}, true) });
   await app.handleGroupMessage(createEvent([
     { type: "at", data: { qq: "12345" } }, { type: "text", data: { text: query } },
   ]));
+  assert.equal(memeLibraryService.claimCalls.length, 0);
+  assert.equal(transport.images.length, 0);
   assert.deepEqual(realtimeLookupService.calls, [{ text: query, intent: "web", lookupSubject: "远征4", lookupFallbackQueries: ["远征4 剧情", "远征4"] }]);
   assert.match(aiService.calls[0]?.identityContext?.realtimeLookup?.promptContext ?? "", /exact numbered installment/);
 });

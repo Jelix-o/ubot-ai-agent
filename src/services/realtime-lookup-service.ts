@@ -3,7 +3,7 @@ import { isIP } from "node:net";
 
 import type { RealtimeLookupResult, RealtimeLookupSource } from "../types.js";
 import { logInfo } from "../logger.js";
-import { coversSearchQuestion, isStaleResult, matchesLookupSubject, planWebQueries, rankWebResult, type WebQueryPlan, type WebSearchCandidate } from "./web-search-policy.js";
+import { coversSearchQuestion, hasRosterListing, rosterLookupSubject, isStaleResult, matchesLookupSubject, planWebQueries, rankWebResult, type WebQueryPlan, type WebSearchCandidate } from "./web-search-policy.js";
 import { WebSearchBackend } from "./web-search-backend.js";
 
 const REQUEST_TIMEOUT_MS = 8_000;
@@ -311,7 +311,9 @@ export class RealtimeLookupService {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.webBudgetMs);
     const signal = controller.signal;
-    const plan = planWebQueries(request.question ?? text, { ...request, lookupQuery: text });
+    const question = request.question ?? text;
+    const rosterSubject = rosterLookupSubject(question);
+    const plan = planWebQueries(question, { ...request, lookupQuery: text });
     const queries = [plan.lookupQuery!, ...(plan.lookupFallbackQueries ?? [])].slice(0, 3);
     if (queries.length === 1) queries.push(plan.lookupQuery!);
     const candidates = new Map<string, WebSearchCandidate>();
@@ -361,6 +363,7 @@ export class RealtimeLookupService {
         const enough = supported.some(item => {
           const content = documents.get(item.url) ?? item.content;
           if (/机构调研|研报/u.test(request.question ?? text) && !supported.some(source => /调研|研报|research report|analyst/iu.test((documents.get(source.url) ?? source.content)))) return false;
+          if (rosterSubject && !hasRosterListing({ ...item, content }, question)) return false;
           if (plan.lookupFreshness === "recent") return Boolean(item.publishedAt) && content.length >= 100;
           if (plan.lookupFreshness === "current") return index > 0 && content.length >= 160 && content.includes(String(this.now().getFullYear()));
           if (plan.lookupFreshness === "all_time" && /冠军|历届|所有|全部/u.test(request.question ?? text)) return index > 0 && /201[0-9]/u.test(content) && content.includes(String(this.now().getFullYear() - 1));
@@ -369,7 +372,10 @@ export class RealtimeLookupService {
         if (enough) break;
       }
       if (!candidates.size) return finish(this.unavailable("web", signal.aborted ? "search_timeout" : lastFailure));
-      const results = [...candidates.values()].filter(item => coversSearchQuestion({ ...item, content: documents.get(item.url) ?? item.content }, request.question ?? text)).sort((a, b) => rankWebResult(b, queries[0]!) - rankWebResult(a, queries[0]!)).slice(0, MAX_WEB_RESULTS);
+      const results = [...candidates.values()].filter(item => coversSearchQuestion({ ...item, content: documents.get(item.url) ?? item.content }, request.question ?? text)).sort((a, b) => {
+        const listing = (item: WebSearchCandidate) => rosterSubject && hasRosterListing({ ...item, content: documents.get(item.url) ?? item.content }, question) ? 1 : 0;
+        return listing(b) - listing(a) || rankWebResult(b, queries[0]!) - rankWebResult(a, queries[0]!);
+      }).slice(0, MAX_WEB_RESULTS);
       if (!results.length) return finish(this.unavailable("web", "no_relevant_results"));
       let remainingChars = MAX_WEB_TOTAL_CHARS;
       const documentLines: string[] = [];
@@ -392,6 +398,7 @@ export class RealtimeLookupService {
           "For latest developments, distinguish publication date, event date and retrieval time. Undated material cannot alone establish the latest result. For upcoming schedules use remaining fixtures as of the cutoff and convert stated time zones to Beijing time. For complete historical lists include all completed editions through the cutoff, never an unfinished or future edition. Do not invent missing years from model memory.",
           "赛程必须逐项比较上述北京时间截止时刻：开赛时刻已经过去的场次不能称为接下来的比赛；若无法核实赛果，单独标为已到开赛时间、状态待核实。完整冠军名单不得计入尚未结束的本届赛事。",
           "Only say you retried if actual search rounds exceed one. Respect requested format; if only names are requested, output the complete supported list without commentary or citations.",
+          ...(rosterSubject ? ["This is a roster question. Cite the relevant source URLs. Count only distinct people explicitly identified as members by a first-party source or corroborating independent sources. A clip, an appearance together or the result title alone does not establish membership. Give a complete roster only when the requested number is supported; otherwise state which memberships are supported and that the full roster could not be verified."] : []),
           ...documentLines,
         ].join("\n") });
     } finally { clearTimeout(timer); controller.abort(); }

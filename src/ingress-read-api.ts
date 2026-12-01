@@ -283,9 +283,11 @@ export class IngressReadApiClient {
    * unavailable ingress or NapCat directory. Worker reads keep the forgiving
    * method above so transient ingress restarts do not interrupt conversation.
    */
-  async listGroupMembersStrict(groupId: string): Promise<Array<{ user_id: number; nickname?: string; card?: string; role?: string }>> {
+  async listGroupMembersStrict(groupId: string, options?: { refresh?: boolean }): Promise<Array<{ user_id: number; nickname?: string; card?: string; role?: string }>> {
     try {
-      const response = await this.fetchRequired(`${this.baseUrl}/read/group_members?group_id=${encodeURIComponent(groupId)}`);
+      const query = new URLSearchParams({ group_id: groupId });
+      if (options?.refresh) query.set("refresh", "1");
+      const response = await this.fetchRequired(`${this.baseUrl}/read/group_members?${query.toString()}`);
       const body = (await response.json()) as { members?: unknown };
       if (!Array.isArray(body.members)) {
         throw new IngressReadApiUnavailableError();
