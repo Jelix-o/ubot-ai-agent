@@ -344,6 +344,7 @@ export interface GroupBotConfig {
   holidayCountdownDateRule?: ScheduleDateRule;
   holidayCountdownWeekdays?: number[];
   botMuted?: boolean;
+  xPostSubscription?: string | null;
   scheduledRemindersEnabled?: boolean;
   blacklistedUserIds?: string[];
   opsAlertsEnabled?: boolean;

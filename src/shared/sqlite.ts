@@ -59,6 +59,7 @@ export type OutboxSuppressionReason =
   | "group_disabled"
   | "group_muted"
   | "stale_mute_ack"
+  | "x_post_subscription_disabled"
   | "invalid_delivery_purpose";
 
 export interface OutboxSuppressionResult {
@@ -1483,6 +1484,15 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       }
       db.exec("UPDATE outbox SET delivery_purpose = 'chat' WHERE delivery_purpose IS NULL OR delivery_purpose NOT IN ('chat', 'scheduled', 'mute_ack')");
     },
+  },
+  {
+    version: 34,
+    name: "add-cloud-x-post-delivery",
+    apply: db => db.exec(
+      "CREATE TABLE IF NOT EXISTS x_post_events (tweet_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL);" +
+      "CREATE INDEX IF NOT EXISTS idx_x_post_events_received_at ON x_post_events(received_at);" +
+      "CREATE TABLE IF NOT EXISTS x_post_outbox (outbox_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE, author TEXT NOT NULL);",
+    ),
   },
 ];
 

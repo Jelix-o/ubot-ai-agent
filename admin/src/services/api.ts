@@ -44,6 +44,7 @@ export interface GroupConfig {
   holidayCountdownDateRule?: ScheduleDateRule;
   holidayCountdownWeekdays?: number[];
   botMuted?: boolean;
+  xPostSubscription?: string | null;
   scheduledRemindersEnabled?: boolean;
   blacklistedUserIds?: string[];
   opsAlertsEnabled?: boolean;
@@ -591,6 +592,7 @@ function setReadonlySession(_session: AdminSession | undefined): void {
 
 export function friendlyApiError(code: string): string {
   return ({
+    invalid_x_post_subscription: "该 X 账号与服务器绑定的监控账号不一致，请刷新后重试。",
     recent_reauth_required: "此操作需要密码复验，请验证后继续。",
     invalid_password: "密码至少 12 位，请更换后重试。",
     invalid_credentials: "账号或密码错误。",

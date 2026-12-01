@@ -74,6 +74,12 @@ npm run dev
 
 主密钥在本地受控配置或秘密管理器保存，不放入命令行、日志、Issue 或 Actions。`ADMIN_SESSION_SECRET`、`ADMIN_TOTP_ENCRYPTION_KEY`、共享群密码和旧 QQ 管理员列表已退休。
 
+### X 原创帖订阅
+
+在 [TwitterAPIs](https://www.twitterapis.com/twitter-monitoring) 使用免费名额绑定一个公开 X 账号，将签名 Webhook 指向后台 HTTPS 地址的 `/api/integrations/x-posts`。把该账号和创建 Webhook 时返回的签名密钥分别存入服务器持久化环境配置的 `UBOT_X_POST_ACCOUNT` 和 `UBOT_TWITTERAPIS_WEBHOOK_SECRET`，然后重启后台。创建监控时只绑定使用的 Webhook，避免把同一账号的帖子推给其他回调。
+
+先触发服务商的测试回调，再到「群配置 → 能力 → X 原创帖订阅」为试验群开启订阅。只有真实原创帖会发到启用订阅、未停用且未静音的群。回调测试时间可在刷新后台页面后查看。实际延迟取决于服务商的轮询和投递，试跑时记录 X 发帖时间和 QQ 到群时间。
+
 <a id="commands"></a>
 ## 群聊指令
 
@@ -448,11 +454,15 @@ Gemini 已退役，不接收新密钥；旧凭据必须在发行方吊销并撤�
 ## 本版更新
 
 <!-- release-notes:start -->
+### v4.5.15
+
+- 支持从云端接收签名 Webhook，将指定 X 账号的原创帖转发到已订阅的 QQ 群。
+
+<!-- release-notes:end -->
+
 ### v4.5.14
 
 - 引用消息后追问数据、统计范围或正文内容时，保留引用上下文并正常作答。身份核验要求问句明确指向群友。
-
-<!-- release-notes:end -->
 
 ### v4.5.13
 

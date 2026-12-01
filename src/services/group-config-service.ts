@@ -6,6 +6,7 @@ import type { GroupConfigShadowWriter } from "./group-config-sqlite-shadow-repos
 import type { V3StateRepository } from "./v3-state-repository.js";
 import { assertRevision, type MutationGuard } from "./state-mutation.js";
 import { isRetiredModelId, removeRetiredGroupModel } from "./retired-models.js";
+import { normalizeXHandle } from "./x-post-relay.js";
 
 const HUIXIAN_PERSONA_ID = "huixian";
 
@@ -42,6 +43,7 @@ export type GroupConfigUpdateInput = Partial<Pick<
   | "holidayCountdownDateRule"
   | "holidayCountdownWeekdays"
   | "botMuted"
+  | "xPostSubscription"
   | "scheduledRemindersEnabled"
   | "blacklistedUserIds"
   | "opsAlertsEnabled"
@@ -633,6 +635,7 @@ function normalizeGroupConfig(group: GroupBotConfig): GroupBotConfig {
     holidayCountdownDateRule: normalizeDateRule(group.holidayCountdownDateRule),
     holidayCountdownWeekdays: normalizeWeekdays(group.holidayCountdownWeekdays),
     botMuted: group.botMuted === true,
+    xPostSubscription: normalizeXHandle(group.xPostSubscription),
     scheduledRemindersEnabled: group.scheduledRemindersEnabled === true,
     blacklistedUserIds: normalizeUserIds(group.blacklistedUserIds),
     opsAlertsEnabled: group.opsAlertsEnabled === true,
@@ -743,6 +746,11 @@ export function normalizeGroupConfigPatch(current: GroupBotConfig, input: GroupC
   }
   if ("botMuted" in input) {
     next.botMuted = normalizeBoolean(input.botMuted, "invalid_group_config");
+  }
+  if ("xPostSubscription" in input) {
+    const author = normalizeXHandle(input.xPostSubscription);
+    if (input.xPostSubscription !== null && !author) throw new GroupConfigValidationError("invalid_x_post_subscription");
+    next.xPostSubscription = author;
   }
   if ("scheduledRemindersEnabled" in input) {
     next.scheduledRemindersEnabled = normalizeBoolean(input.scheduledRemindersEnabled, "invalid_group_config");

@@ -169,6 +169,7 @@ try {
     password: PASSWORD,
     stateEncryptionKey: TEST_STATE_KEY,
     sharedDb,
+    xPostWebhook: { account: "example", secret: crypto.randomUUID() },
     groupConfigService,
     groupMemoryStore: memoryStore,
     knowledgeBaseStore,
@@ -544,6 +545,8 @@ async function verifyBrowserExperience(baseUrl, screenshotDir) {
     const experience = desktop.getByRole("checkbox", { name: /^群聊体验增强/ });
     const personalReminders = desktop.getByRole("checkbox", { name: /^个人一次性提醒/ });
     const assistance = desktop.getByRole("checkbox", { name: /^交互辅助/ });
+    const xPosts = desktop.getByRole("checkbox", { name: /^推送 @example 到当前群/ });
+    if (await xPosts.isChecked()) throw new Error("X post subscription must default off.");
     if(await assistance.isChecked()) throw new Error("Interaction assistance must default off.");
     if (await poke.isChecked()) throw new Error("Poke-back must default off.");
     if (await experience.isChecked() || await personalReminders.isChecked()) throw new Error("New experience controls must default off.");
@@ -551,6 +554,7 @@ async function verifyBrowserExperience(baseUrl, screenshotDir) {
     await experience.check();
     await personalReminders.check();
     await assistance.check();
+    await xPosts.check();
     await desktop.getByRole("spinbutton", { name: "被戳后回戳概率（%）" }).fill("0");
     await desktop.getByText("仅控制机器人被戳后的回戳；0% 表示永不回戳，不影响读空气、指定成员低频参与或普通回复。", { exact: true }).waitFor();
     await saveGroup();
@@ -558,6 +562,7 @@ async function verifyBrowserExperience(baseUrl, screenshotDir) {
     if (!await poke.isChecked() || await desktop.getByRole("spinbutton", { name: "被戳后回戳概率（%）" }).inputValue() !== "0") throw new Error("Poke-back controls did not persist.");
     if (!await experience.isChecked() || !await personalReminders.isChecked()) throw new Error("Experience and personal reminder controls did not persist.");
     if(!await assistance.isChecked()) throw new Error("Interaction assistance control did not persist.");
+    if (!await xPosts.isChecked()) throw new Error("X post subscription did not persist.");
     await assertNoHorizontalOverflow(desktop, "desktop group interactions");
     await desktop.screenshot({ path: path.join(screenshotDir, "group-interactions-desktop.png"), fullPage: true });
     await desktop.setViewportSize({ width: 375, height: 812 });
@@ -566,6 +571,7 @@ async function verifyBrowserExperience(baseUrl, screenshotDir) {
     await desktop.screenshot({ path: path.join(screenshotDir, "group-interactions-mobile.png"), fullPage: true });
     await desktop.setViewportSize({ width: 1440, height: 1000 });
     await poke.uncheck();
+    await xPosts.uncheck();
     await saveGroup();
 
     await desktop.goto(`${baseUrl}/groups?tab=reply`, { waitUntil: "networkidle" });

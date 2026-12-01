@@ -54,6 +54,11 @@ const reminderForm = reactive({
   enabled: true,
 });
 const form = reactive<GroupConfig>(defaultGroupConfig());
+const xPostStatus = shallowRef<{ account: string | null; lastTestAt: number | null }>();
+const xPostSubscriptionEnabled = computed({
+  get: () => Boolean(xPostStatus.value?.account && form.xPostSubscription === xPostStatus.value.account),
+  set: (enabled: boolean) => { form.xPostSubscription = enabled ? xPostStatus.value?.account : null; },
+});
 const blacklistedUserIds = computed<string[]>({
   get: () => form.blacklistedUserIds ?? [],
   set: (userIds) => {
@@ -62,7 +67,10 @@ const blacklistedUserIds = computed<string[]>({
 });
 const editableFields = ["interactionAssistanceEnabled", "groupExperienceEnabled", "personalRemindersEnabled", "audioReplyEnabled", "singingEnabled", "ambientReplyEnabled", "ambientReplyCooldownSeconds", "pokeReplyEnabled", "pokeReplyProbabilityPercent", "pokeReplyUserCooldownSeconds", "pokeReplyGroupCooldownSeconds", "enabled", "replyModelMode", "replyModelSource", "participationMode", "liveChatDelaySeconds", "liveChatUserIds", "blacklistedUserIds", "botMuted", "opsAlertsEnabled", "triggerKeywords", "onlineLookupEnabled", "visionEnabled", "ambientGroupContextEnabled", "htmlPreviewEnabled", "naturalImageRequestsEnabled", "dailyReportEnabled", "dailyReportTime", "dailyReportDateRule", "dailyReportWeekdays", "dailyReportTopUserCount", "holidayCountdownEnabled", "holidayCountdownTime", "holidayCountdownDateRule", "holidayCountdownWeekdays", "scheduledRemindersEnabled"] as const;
 function configValues(): Record<string, unknown> {
-  return Object.fromEntries(editableFields.filter(key => app.role === "super_admin" || !["replyModelMode", "replyModelSource"].includes(key)).map((key) => [key, key === "triggerKeywords" ? (form.triggerKeywords || []).filter((item) => item.keyword.trim()).map((item) => ({ ...item, keyword: item.keyword.trim() })) : form[key]]));
+  return {
+    ...Object.fromEntries(editableFields.filter(key => app.role === "super_admin" || !["replyModelMode", "replyModelSource"].includes(key)).map((key) => [key, key === "triggerKeywords" ? (form.triggerKeywords || []).filter((item) => item.keyword.trim()).map((item) => ({ ...item, keyword: item.keyword.trim() })) : form[key]])),
+    xPostSubscription: form.xPostSubscription ?? null,
+  };
 }
 const dirty = computed(() => Boolean(revision.value) && JSON.stringify(configValues()) !== JSON.stringify(originalConfig.value));
 const reminderBaseline = shallowRef(JSON.stringify(reminderForm));
@@ -122,6 +130,7 @@ function defaultGroupConfig(): GroupConfig {
     holidayCountdownDateRule: "all",
     holidayCountdownWeekdays: [],
     botMuted: false,
+    xPostSubscription: null,
     interactionAssistanceEnabled: false, groupExperienceEnabled: false, personalRemindersEnabled: false, audioReplyEnabled: false, singingEnabled: false,
     ambientReplyEnabled: false, ambientReplyCooldownSeconds: 600,
     pokeReplyEnabled: false, pokeReplyProbabilityPercent: 25, pokeReplyUserCooldownSeconds: 60, pokeReplyGroupCooldownSeconds: 30,
@@ -160,13 +169,15 @@ async function load(): Promise<void> {
   loading.value = true;
   loadError.value = "";
   try {
-    const [data] = await Promise.all([
+    const [data, xStatus] = await Promise.all([
       api<GroupConfig & { revision: string }>(`/api/groups/${encodeURIComponent(groupId)}/config`),
+      api<{ account: string | null; lastTestAt: number | null }>("/api/integrations/x-posts/status").catch(() => undefined),
       loadModelOptions(),
       loadMemberOptions(groupId),
     ]);
     if (serial !== loadSerial || groupId !== app.groupId) return;
     revision.value = data.revision;
+    xPostStatus.value = xStatus;
     resetForm(data);
     resetReminderForm();
     await Promise.all([
@@ -526,7 +537,8 @@ watch(() => app.groupId, () => {
             </div>
           </section>
         </template>
-        <section v-else-if="activeTab === 'capabilities'" class="panel group-config-card">
+        <template v-else-if="activeTab === 'capabilities'">
+        <section class="panel group-config-card">
           <div class="section-intro"><h2>能力开关</h2><p>为当前群选择需要的能力，保存后生效。</p></div>
           <fieldset class="poke-settings">
             <legend>戳一戳回戳</legend>
@@ -543,6 +555,22 @@ watch(() => app.groupId, () => {
           </div>
           <p class="muted">日报、节日倒计时和管理员定时提醒在「排程」中配置。</p>
         </section>
+        <section class="panel group-config-card">
+          <div class="section-intro"><h2>X 原创帖订阅</h2></div>
+          <label v-if="xPostStatus?.account" class="switch-line">
+            <span><strong>推送 @{{ xPostStatus.account }} 到当前群</strong><small>群停用或静音时暂停推送。</small></span>
+            <input v-model="xPostSubscriptionEnabled" :disabled="readonly" type="checkbox" />
+          </label>
+          <p v-if="xPostStatus?.account" class="muted">
+            {{ xPostStatus.lastTestAt ? "本次启动收到测试回调 " + formatDateTime(new Date(xPostStatus.lastTestAt).toISOString()) : "本次启动等待服务商测试回调。" }}
+          </p>
+          <p v-else class="muted">{{ xPostStatus ? "服务器尚未绑定 X 账号。" : "暂时无法读取 X 订阅状态。" }}</p>
+          <label v-if="form.xPostSubscription && form.xPostSubscription !== xPostStatus?.account" class="switch-line">
+            <span><strong>旧订阅 @{{ form.xPostSubscription }}</strong><small>等待服务器恢复该账号，或关闭并保存以移除此订阅。</small></span>
+            <input :checked="true" :disabled="readonly" type="checkbox" @change="form.xPostSubscription = null" />
+          </label>
+        </section>
+        </template>
         <section v-else-if="activeTab === 'permissions'" class="panel group-config-card">
           <div class="section-intro"><h2>成员权限</h2><p>成员身份、备注和隐私退出在成员详情中维护。</p></div>
           <div class="field-grid">

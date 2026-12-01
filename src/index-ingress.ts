@@ -9,6 +9,7 @@ import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { V3StateRepository } from "./services/v3-state-repository.js";
 import { loadConfig } from "./config.js";
+import { groupReceivesXPosts, X_POST_OUTBOX_KIND } from "./services/x-post-relay.js";
 import { parseForwardNodes, sendForwardOrFallback } from "./forward-message.js";
 import { lstat, readFile, realpath, rm } from "node:fs/promises";
 import path from "node:path";
@@ -285,7 +286,7 @@ export function markOutboxDeliveryFailed(
   const retryable = !scheduledRejected && !(error instanceof ConversationOutboxEnvelopeError) &&
     row.kind !== "request_progress" &&
     !retiredVoice &&
-    (!["generated_image", "forward", "poke", "meme_image", "personal_reminder_notice", "reminder_control", "audio_asset", "audio_caption", "audio_progress", "chat_ranking_text", "chat_ranking_image"].includes(row.kind) || error instanceof NapCatActionNotSentError);
+    (![X_POST_OUTBOX_KIND, "generated_image", "forward", "poke", "meme_image", "personal_reminder_notice", "reminder_control", "audio_asset", "audio_caption", "audio_progress", "chat_ranking_text", "chat_ranking_image"].includes(row.kind) || error instanceof NapCatActionNotSentError);
   sharedDb.markOutboxFailed(row.id, retryable ? 2_000 : null);
   return retryable ? "retryable" : "terminal";
 }
@@ -736,7 +737,14 @@ export class IngressApp {
         reason = "stale_mute_ack";
       } else if (group.botMuted === true && row.delivery_purpose !== "scheduled" && row.delivery_purpose !== "mute_ack") {
         reason = "group_muted";
+      } else if (row.kind === X_POST_OUTBOX_KIND) {
+        const delivery = this.sharedDb.db.prepare("SELECT author FROM x_post_outbox WHERE outbox_id = ?").get(row.id);
+        if (typeof delivery?.author !== "string" || !groupReceivesXPosts(group, delivery.author)) {
+          reason = "x_post_subscription_disabled";
+        }
       }
+    } else if (row.kind === X_POST_OUTBOX_KIND) {
+      reason = "group_unavailable";
     }
     if (!reason) return false;
 

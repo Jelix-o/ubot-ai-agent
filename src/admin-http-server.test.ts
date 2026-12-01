@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { AddressInfo } from "node:net";
@@ -308,6 +309,7 @@ async function startFixture(
     listGroupMembers?: (groupId: string) => Promise<NapcatGroupMember[]>;
     htmlPreviewService?: HtmlPreviewTestService;
     imagePreviewService?: ImagePreviewTestService;
+    xPostWebhook?: { account: string; secret: string };
   } = {},
 ) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "admin-v3-"));
@@ -366,6 +368,7 @@ async function startFixture(
     password: "secret-password",
     stateEncryptionKey: TEST_STATE_KEY,
     sharedDb: db,
+    xPostWebhook: options.xPostWebhook,
     groupConfigService,
     groupMemoryStore: memories,
     knowledgeBaseStore: knowledge,
@@ -408,6 +411,68 @@ async function startFixture(
   t.after(() => rm(dir, { recursive: true, force: true }));
   return { baseUrl, db, settings, memories, operations, tasks, htmlPreviewService, imagePreviewService, memeLibraryService, repository, audioGenerationService };
 }
+
+test("TwitterAPIs Webhook verifies the raw body, classifies original posts and deduplicates across groups", async t => {
+  const account = "example";
+  const secret = randomBytes(32).toString("hex");
+  const { baseUrl, db } = await startFixture(t, { xPostWebhook: { account, secret } });
+  const auth = await login(baseUrl);
+  const headers = { Cookie: auth.cookie, "X-CSRF-Token": auth.csrf, "Content-Type": "application/json" };
+  const configure = async (groupId: string, patch: Record<string, unknown>) => {
+    const route = "/api/groups/" + groupId + "/config";
+    const before = await request(baseUrl, route, { headers }).then(response => response.json());
+    return request(baseUrl, route, {
+      method: "PATCH", headers, body: JSON.stringify({ expectedRevision: before.revision, patch }),
+    });
+  };
+  assert.equal((await configure("67890", { xPostSubscription: "elsewhere" })).status, 400);
+  assert.equal((await configure("67890", { xPostSubscription: "@EXAMPLE" })).status, 200);
+  assert.equal((await configure("100200", { xPostSubscription: account })).status, 200);
+
+  const hook = "/api/integrations/x-posts";
+  const submit = (
+    event: unknown,
+    options: { tampered?: boolean; expired?: boolean } = {},
+  ) => {
+    const raw = JSON.stringify(event, null, 2);
+    const timestamp = Math.floor(Date.now() / 1000) - (options.expired ? 305 : 0);
+    const mac = createHmac("sha256", secret).update(timestamp + "." + raw).digest("hex");
+    return request(baseUrl, hook, {
+      method: "POST",
+      body: options.tampered ? raw + " " : raw,
+      headers: { "X-TwitterAPIs-Signature": "t=" + timestamp + ",v1=" + mac },
+    });
+  };
+  assert.equal((await request(baseUrl, hook, { method: "POST" })).status, 401);
+  assert.equal((await submit({ event: "webhook.test" }, { tampered: true })).status, 401);
+  assert.equal((await submit({ event: "webhook.test" }, { expired: true })).status, 401);
+  assert.equal((await submit({ event: "webhook.test" })).status, 200);
+  const status = await request(baseUrl, hook + "/status", { headers }).then(response => response.json());
+  assert.equal(status.account, account);
+  assert.ok(status.lastTestAt);
+  assert.equal(JSON.stringify(status).includes(secret), false);
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 0);
+
+  const tweet = {
+    id: "1899999999999999999", author: { username: account }, text: "测试 [CQ:at,qq=all]",
+    is_reply: false, is_quote: false, is_retweet: false,
+  };
+  const event = { event: "tweet.created", handle: account, tweet };
+  for (const changed of [
+    { is_reply: true }, { is_quote: true }, { is_retweet: true }, { is_quote: undefined },
+    { author: { username: "elsewhere" } },
+  ]) {
+    assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, ...changed } })).json(), { ok: true, skipped: true });
+  }
+  assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 2 });
+  assert.equal((await configure("100200", { xPostSubscription: null })).status, 200);
+  assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 0, duplicate: true });
+  assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, id: "1899999999999999998" } })).json(), { ok: true, queued: 1 });
+  const rows = db.db.prepare("SELECT group_id, text FROM outbox").all();
+  assert.deepEqual(rows.map(row => row.group_id).sort(), ["100200", "67890", "67890"]);
+  assert.ok(rows.every(row => String(row.text).includes("&#91;CQ:at,qq=all&#93;")));
+  assert.ok(rows.some(row => String(row.text).endsWith("https://x.com/example/status/" + tweet.id)));
+});
 
 function createStartupOnlyServer(port: number, ensureInitialized: () => Promise<void>): AdminHttpServer {
   return new AdminHttpServer({

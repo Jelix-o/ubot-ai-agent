@@ -63,6 +63,7 @@ import type { ModelHealthHistoryStore, ModelHealthHistoryEntry } from "./service
 import { getServerStatusSnapshot, probeSystemModel, probeImageIntentModel } from "./services/model-probe-service.js";
 import { buildGroupMemberProfiles, buildSubjectLabel } from "./services/member-profile-service.js";
 import { isScheduleDateRuleMatched } from "./utils/schedule-date-rule.js";
+import { enqueueXPost, normalizeXHandle, readTwitterApisOriginalPost, verifyTwitterApisSignature } from "./services/x-post-relay.js";
 import type { AdminSession, AdminTaskStatus, AdminTaskType, AiHealthStatus, CharacterProfile, GroupBotConfig, GroupMemberProfile, GroupMemory, GroupMemoryEvidence, GroupMemoryEvidencePreview, GroupMemoryType, NapcatGroupInfo, NapcatGroupMember, ScheduleDateRule, SystemCommandConfig, SystemModelPurpose, SystemSettings } from "./types.js";
 
 interface AdminHttpServerOptions {
@@ -103,6 +104,7 @@ interface AdminHttpServerOptions {
   listGroupMembers?: (groupId: string) => Promise<NapcatGroupMember[]>;
   listGroups?: () => Promise<NapcatGroupInfo[]>;
   sharedDb?: SharedDb;
+  xPostWebhook?: { account: string; secret: string };
 }
 
 type RouteParams = Record<string, string>;
@@ -467,6 +469,11 @@ export class AdminHttpServer {
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = trimTrailingSlash(url.pathname);
 
+      if (req.method === "POST" && pathname === "/api/integrations/x-posts") {
+        await this.handleXPostWebhook(req, res);
+        return;
+      }
+
       if (new Set([
         "/api/auth/totp",
         "/api/auth/totp/enroll",
@@ -546,6 +553,40 @@ export class AdminHttpServer {
     }
   }
 
+  private lastXPostWebhookTestAt?: number;
+
+  private async handleXPostWebhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const { xPostWebhook, sharedDb, groupConfigService } = this.options;
+    if (!xPostWebhook || !sharedDb) {
+      this.sendJson(res, { error: "not_found" }, 404);
+      return;
+    }
+    const signature = req.headers["x-twitterapis-signature"];
+    if (typeof signature !== "string") {
+      this.sendJson(res, { error: "invalid_signature" }, 401);
+      return;
+    }
+    const body = await readBinaryBody(req, 256 * 1024, "request_body_too_large");
+    if (!verifyTwitterApisSignature(xPostWebhook.secret, signature, body)) {
+      this.sendJson(res, { error: "invalid_signature" }, 401);
+      return;
+    }
+    const event = parseJsonBody(body);
+    if (event.event === "webhook.test") {
+      this.lastXPostWebhookTestAt = Date.now();
+      logInfo("TwitterAPIs webhook test received.");
+      this.sendJson(res, { ok: true });
+      return;
+    }
+    const post = readTwitterApisOriginalPost(event, xPostWebhook.account);
+    if (!post) {
+      this.sendJson(res, { ok: true, skipped: true });
+      return;
+    }
+    const result = enqueueXPost(sharedDb, await groupConfigService.getAll(), post);
+    this.sendJson(res, { ok: true, ...result });
+  }
+
   private async handleApi(
     req: IncomingMessage,
     res: ServerResponse,
@@ -555,6 +596,14 @@ export class AdminHttpServer {
   ): Promise<void> {
     if (!session) {
       this.sendJson(res, { error: "unauthorized" }, 401);
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/integrations/x-posts/status") {
+      this.sendJson(res, {
+        account: this.options.xPostWebhook?.account ?? null,
+        lastTestAt: this.lastXPostWebhookTestAt ?? null,
+      });
       return;
     }
 
@@ -2529,6 +2578,13 @@ export class AdminHttpServer {
           this.sendJson(res, { error: "reply_model_not_approved" }, 403);
           return;
         }
+        if ("xPostSubscription" in update && update.xPostSubscription !== null) {
+          const handle = normalizeXHandle(update.xPostSubscription);
+          if (!handle || handle !== this.options.xPostWebhook?.account) {
+            this.sendJson(res, { error: "invalid_x_post_subscription" }, 400);
+            return;
+          }
+        }
         const group = await this.options.groupConfigService.updateGroupConfig(params.id, update, guardModelUpdate ? { expectedRevision: rawBody.expectedRevision as string } : undefined);
         this.invalidateMemberProfileCache(params.id);
         await this.recordOperation({
@@ -3915,12 +3971,13 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     chunks.push(buffer);
   }
 
-  if (chunks.length === 0) {
-    return {};
-  }
+  return parseJsonBody(Buffer.concat(chunks));
+}
 
+function parseJsonBody(body: Buffer): Record<string, unknown> {
+  if (body.length === 0) return {};
   try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    const parsed = JSON.parse(body.toString("utf8")) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new AdminRequestBodyError("invalid_json_body", 400);
     }
@@ -3931,14 +3988,14 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
 }
 
-async function readBinaryBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+async function readBinaryBody(req: IncomingMessage, maxBytes: number, sizeError = "meme_image_size_invalid"): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
     size += buffer.length;
     if (size > maxBytes) {
-      throw new AdminRequestBodyError("meme_image_size_invalid", 413);
+      throw new AdminRequestBodyError(sizeError, 413);
     }
     chunks.push(buffer);
   }
@@ -4364,6 +4421,7 @@ function sanitizeGroupAdminConfigPatch(body: Record<string, unknown>, currentPri
     "holidayCountdownDateRule",
     "holidayCountdownWeekdays",
     "botMuted",
+    "xPostSubscription",
     "scheduledRemindersEnabled",
     "blacklistedUserIds",
     "opsAlertsEnabled",

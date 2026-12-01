@@ -5,6 +5,7 @@ import { logError, logInfo } from "./logger.js";
 import { AdminHttpServer } from "./admin-http-server.js";
 import { IngressReadApiClient } from "./ingress-read-api.js";
 import { GroupConfigService } from "./services/group-config-service.js";
+import { normalizeXHandle } from "./services/x-post-relay.js";
 import { GroupConfigSqliteShadowRepository } from "./services/group-config-sqlite-shadow-repository.js";
 import { GroupMemoryStore } from "./services/group-memory-store.js";
 import { KnowledgeBaseStore } from "./services/knowledge-base-store.js";
@@ -106,6 +107,8 @@ export async function main(): Promise<void> {
   await memeLibraryService?.initialize();
   const audioGenerationService = v3State ? new AudioGenerationService(v3State,path.join(config.dataDir,"audio-assets")) : undefined;
 
+  const xPostAccount = normalizeXHandle(process.env.UBOT_X_POST_ACCOUNT);
+  const xPostSecret = process.env.UBOT_TWITTERAPIS_WEBHOOK_SECRET?.trim();
   const server = new AdminHttpServer({
     host: config.adminHttpHost,
     port: config.adminHttpPort,
@@ -132,6 +135,9 @@ export async function main(): Promise<void> {
     listGroupMembers: (groupId) => readClient.listGroupMembersStrict(groupId),
     listGroups: () => readClient.listGroups(),
     sharedDb,
+    xPostWebhook: v3State && xPostAccount && xPostSecret
+      ? { account: xPostAccount, secret: xPostSecret }
+      : undefined,
   });
 
   await server.start();
