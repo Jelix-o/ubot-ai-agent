@@ -12,7 +12,7 @@ import { WorkerApp } from "./index-worker.js";
 import { parseGroupMessage } from "./utils/message-parser.js";
 import { serializeCanonicalMessageSegments } from "./utils/persisted-message-segments.js";
 import { ImageRequestRepository } from "./services/image-request-repository.js";
-import { enqueueXPost } from "./services/x-post-relay.js";
+import { enqueueXPost, processQueuedXPost } from "./services/x-post-relay.js";
 import { ImagePreviewArchiveService } from "./services/image-preview-archive-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import type { RequestUnderstandingRouter, RequestUnderstandingInput, RequestUnderstanding } from "./services/request-understanding.js";
@@ -420,12 +420,14 @@ test("Ingress applies current mute policy to queued deliveries, batches, and gen
   const subscribed = { ...groupConfig, groupId: "speaking-group", botMuted: false, xPostSubscription: "example" };
   state.saveGroup(subscribed);
   assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "100", text: "release" }), { queued: 1 });
+  await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   await emitter.runEmitterSafely();
-  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\nrelease\nhttps://x.com/example/status/100");
+  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
   assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "101", text: "release" }), { queued: 1 });
+  await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   state.saveGroup({ ...subscribed, xPostSubscription: undefined });
   await emitter.runEmitterSafely();
-  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\nrelease\nhttps://x.com/example/status/100");
+  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
   assert.deepEqual(queueDb.db.prepare("SELECT status FROM outbox WHERE kind = 'x_original_post' ORDER BY id").all()
     .map(row => row.status), ["sent", "cancelled"]);
 });

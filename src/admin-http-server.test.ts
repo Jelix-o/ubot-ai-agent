@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { AdminHttpServer, resolveTrustedClientIp } from "./admin-http-server.js";
+import { processQueuedXPost } from "./services/x-post-relay.js";
 import { ScheduledReminderService } from "./services/scheduled-reminder-service.js";
 import { ScheduledReminderStore } from "./services/scheduled-reminder-store.js";
 import { SharedDb } from "./shared/sqlite.js";
@@ -415,7 +416,7 @@ async function startFixture(
 test("TwitterAPIs Webhook verifies the raw body, classifies original posts and deduplicates across groups", async t => {
   const account = "example";
   const secret = randomBytes(32).toString("hex");
-  const { baseUrl, db } = await startFixture(t, { xPostWebhook: { account, secret } });
+  const { baseUrl, db, repository } = await startFixture(t, { xPostWebhook: { account, secret } });
   const auth = await login(baseUrl);
   const headers = { Cookie: auth.cookie, "X-CSRF-Token": auth.csrf, "Content-Type": "application/json" };
   const configure = async (groupId: string, patch: Record<string, unknown>) => {
@@ -465,12 +466,21 @@ test("TwitterAPIs Webhook verifies the raw body, classifies original posts and d
     assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, ...changed } })).json(), { ok: true, skipped: true });
   }
   assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 2 });
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 0, "the webhook returns before translation");
+  const translate = async () => "中文译文 [CQ:at,qq=all]";
+  await processQueuedXPost(db, async () => repository.getGroups().groups, translate);
   assert.equal((await configure("100200", { xPostSubscription: null })).status, 200);
   assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 0, duplicate: true });
   assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, id: "1899999999999999998" } })).json(), { ok: true, queued: 1 });
+  const now = Date.now();
+  const failedTranslation = async () => "untranslated";
+  await processQueuedXPost(db, async () => repository.getGroups().groups, failedTranslation, now);
+  assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 2);
+  await processQueuedXPost(db, async () => repository.getGroups().groups, failedTranslation, now + 30_000);
   const rows = db.db.prepare("SELECT group_id, text FROM outbox").all();
   assert.deepEqual(rows.map(row => row.group_id).sort(), ["100200", "67890", "67890"]);
-  assert.ok(rows.every(row => String(row.text).includes("&#91;CQ:at,qq=all&#93;")));
+  assert.equal(rows.filter(row => String(row.text).includes("中文译文 &#91;CQ:at,qq=all&#93;")).length, 2);
+  assert.ok(rows.some(row => String(row.text).includes("中文翻译暂不可用") && !String(row.text).includes("untranslated")));
   assert.ok(rows.some(row => String(row.text).endsWith("https://x.com/example/status/" + tweet.id)));
 });
 

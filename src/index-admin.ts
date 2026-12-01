@@ -5,7 +5,7 @@ import { logError, logInfo } from "./logger.js";
 import { AdminHttpServer } from "./admin-http-server.js";
 import { IngressReadApiClient } from "./ingress-read-api.js";
 import { GroupConfigService } from "./services/group-config-service.js";
-import { normalizeXHandle } from "./services/x-post-relay.js";
+import { normalizeXHandle, processQueuedXPost, X_POST_TRANSLATION_INSTRUCTION } from "./services/x-post-relay.js";
 import { GroupConfigSqliteShadowRepository } from "./services/group-config-sqlite-shadow-repository.js";
 import { GroupMemoryStore } from "./services/group-memory-store.js";
 import { KnowledgeBaseStore } from "./services/knowledge-base-store.js";
@@ -76,16 +76,12 @@ export async function main(): Promise<void> {
   if (characterProfileService && !await characterProfileService.getHuixianProfile()) {
     throw new Error("v3_huixian_profile_missing");
   }
+  const backgroundAi = new ConfiguredAiService(
+    new AiService(config.openAiBaseUrl, config.openAiApiKey, config.openAiModel),
+    systemSettingsStore, "reply", undefined, undefined, capabilityPolicy,
+  );
   const scheduledReminderService = new ScheduledReminderService(
-    new ScheduledReminderStore(config.scheduledReminderStorePath, v3State),
-    new ConfiguredAiService(
-      new AiService(config.openAiBaseUrl, config.openAiApiKey, config.openAiModel),
-      systemSettingsStore,
-      "reply",
-      undefined,
-      undefined,
-      capabilityPolicy,
-    ),
+    new ScheduledReminderStore(config.scheduledReminderStorePath, v3State), backgroundAi,
   );
   const adminTaskStore = new AdminTaskStore(config.adminTasksPath, v3State);
   const modelHealthHistoryStore = new ModelHealthHistoryStore(config.modelHealthHistoryPath, v3State);
@@ -141,6 +137,16 @@ export async function main(): Promise<void> {
   });
 
   await server.start();
+  let translationWork: Promise<void> | undefined;
+  const translationTimer = v3State && xPostAccount && xPostSecret ? setInterval(() => {
+    if (translationWork) return;
+    translationWork = processQueuedXPost(
+      sharedDb, () => groupConfigService.getAll(),
+      (text, signal) => backgroundAi.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
+    ).then(() => undefined).catch(() => {
+      logError("Could not process a queued X post.");
+    }).finally(() => { translationWork = undefined; });
+  }, 1000) : undefined;
   logInfo("Admin HTTP server started.", {
     host: config.adminHttpHost,
     port: config.adminHttpPort,
@@ -149,6 +155,8 @@ export async function main(): Promise<void> {
   const shutdown = async () => {
     logInfo("Admin shutting down...");
     server.close();
+    clearInterval(translationTimer);
+    await translationWork;
     await audioGenerationService?.stop();
     sharedDb.close();
     process.exit(0);

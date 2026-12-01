@@ -32,7 +32,7 @@ export type RuntimeAiService = Pick<
   | "generateBroadcastQuip"
   | "generateScheduledReminderText"
   | "generateChatPeriodSummary"
-> & Partial<Pick<AiService, "resolveConversationContext" | "classifyImageIntent" | "classifyRequest">>;
+> & Partial<Pick<AiService, "resolveConversationContext" | "translatePublicPost" | "classifyImageIntent" | "classifyRequest">>;
 
 type RuntimeAiFactory = (model: Pick<
   SystemModelConfig,
@@ -200,6 +200,11 @@ export class ConfiguredAiService implements RuntimeAiService, ImageIntentClassif
   async resolveConversationContext(args: Parameters<AiService["resolveConversationContext"]>[0]): Promise<string> {
     const service = await this.resolveService("reply");
     return service.resolveConversationContext ? service.resolveConversationContext(args) : "";
+  }
+
+  async translatePublicPost(...args: Parameters<AiService["translatePublicPost"]>): Promise<string> {
+    const service = await this.resolveService("summary");
+    return withModelOperation("background", undefined, () => service.translatePublicPost?.(...args) ?? Promise.resolve(""), this.modelIds.get(service));
   }
 
   async generateStaticHtml(

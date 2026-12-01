@@ -1494,6 +1494,16 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       "CREATE TABLE IF NOT EXISTS x_post_outbox (outbox_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE, author TEXT NOT NULL);",
     ),
   },
+  {
+    version: 35,
+    name: "queue-cloud-x-post-translations",
+    apply: db => db.exec(
+      "CREATE TABLE IF NOT EXISTS x_post_translations (" +
+      "tweet_id TEXT PRIMARY KEY REFERENCES x_post_events(tweet_id) ON DELETE CASCADE," +
+      "author TEXT NOT NULL, body TEXT NOT NULL, groups_json TEXT NOT NULL," +
+      "attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL);",
+    ),
+  },
 ];
 
 const MAX_OUTBOX_DELIVERY_ATTEMPTS = 3;

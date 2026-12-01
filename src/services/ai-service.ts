@@ -448,6 +448,17 @@ export class AiService {
     return completion.choices[0]?.message?.content?.trim() ?? "";
   }
 
+  async translatePublicPost(instruction: string, text: string, signal: AbortSignal): Promise<string> {
+    const completion = await this.chatCompletions.create({
+      model: this.model,
+      messages: [{ role: "system", content: instruction }, { role: "user", content: text }],
+      max_tokens: 2400,
+      stream: false,
+    }, { signal, timeout: 8_000, maxRetries: 0 }) as OpenAI.Chat.Completions.ChatCompletion;
+    assertCompletionAllowed(completion.choices[0]);
+    return completion.choices[0]?.message?.content?.trim() ?? "";
+  }
+
   /**
    * Classifies a pre-sanitized natural-language message through one forced
    * native tool call. This intentionally has no text fallback, no tool
