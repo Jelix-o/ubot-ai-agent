@@ -384,12 +384,21 @@ export function parseIdentityCheck(
 ): IdentityCheck | undefined {
   const explicitIds = realTargetIds(targets, botQq);
   const mentionIds = realMentionIds(targets, botQq);
-  const value = stripVerifiedMentionPrefix(text.normalize("NFKC").trim(), mentionIds);
+  const normalized = text.normalize("NFKC").trim();
+  const value = stripVerifiedMentionPrefix(normalized, mentionIds);
   const match = value.match(/^(?:请问|请确认|确认一下)?(.{0,30}?)(?:是不是|是否是)(.{1,30}?)(?:[?？。！!]|吗|嘛|呢)*$/u);
   if (!match) return undefined;
   const left = match[1]!.trim();
   const right = match[2]!.trim();
-  if (!exactAliasIds(group, left).length && !exactAliasIds(group, right).length && !explicitIds.length) return undefined;
+  const operands = [left, right];
+  const hasIdentityOperand = operands.some(label => exactAliasIds(group, label).length > 0 ||
+    (personPronoun.test(label) && explicitIds.length > 0) ||
+    (label.startsWith("@") && mentionIds.includes(label.slice(1))));
+  // A reply identifies the message author, but the question might be about
+  // its contents. Require an operand to refer to a member explicitly. A
+  // leading verified @ can itself be the subject when no words follow it.
+  const hasMentionSubject = !left && value !== normalized;
+  if (!hasIdentityOperand && !hasMentionSubject) return undefined;
   const fallbackReason = comparisonFallbackReason(left, right, group);
   return { left, right, explicitIds, mentionIds, ...(fallbackReason ? { fallbackReason } : {}) };
 }

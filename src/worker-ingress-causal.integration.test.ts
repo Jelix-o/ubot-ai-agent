@@ -2370,6 +2370,27 @@ test("identity replay: unregistered names and public figures remain ordinary que
   assert.ok(f.ai.calls.every(call => (call.identityContext as AiIdentityContext | undefined)?.manualIdentities?.every(identity => identity.userIds.every(id => id === USER_ID))));
 });
 
+test("unified replay: a statistics question keeps the quoted report in chat without looking up its author", async t => {
+  const f = conversationReplay(t, { manualIdentities: replayIdentities });
+  const report = "本周调用量报告。这份统计只汇总经过示例平台的请求。";
+  const quoted = f.add(report, USER_ID, { passive: true });
+  f.transport.getMessage = async id => id === quoted.id
+    ? { messageId: id, groupId: GROUP_ID, userId: USER_ID, text: report, images: [] }
+    : undefined;
+  f.transport.listGroupMembers = async () => assert.fail("a statistics question does not need a member roster");
+  const u = unifiedReplay(t, f, input => ({
+    action: "chat", relation: "follow_up", sourceRowIds: [input.sourceRowId, quoted.input.sourceRowId],
+  }));
+  f.ai.replies.push({ text: "这份报告统计经过该平台的请求，模型是否开放权重由统计口径另行决定。" });
+
+  await u.run(f.add("这个统计是不是不包含闭源模型调用量", USER_ID, { replyToMessageId: quoted.id }));
+
+  assert.equal(u.inputs.length, 1);
+  assert.equal(f.ai.calls.length, 1);
+  assert.equal(f.identity().replyContext?.text, report);
+  assert.match(identityOutbox(f)[0]?.text ?? "", /经过该平台的请求/u);
+});
+
 test("identity replay: colloquial who questions verify the saved alias and never append a fallback meme", async t => {
   let memeClaims = 0;
   const f = conversationReplay(t, { manualIdentities: replayIdentities }, false, undefined, undefined, { memeLibraryService: {

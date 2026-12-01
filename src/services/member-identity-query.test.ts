@@ -140,9 +140,7 @@ test("ordinary comparison candidates explicitly fall back without an identity cl
   assert.equal(relationship.status, "fallback");
   assert.equal(relationship.handled, false);
   assert.equal(relationship.needsDirectory, false);
-  const narrative = resolve("@1418509802 先说一句，她是不是喜欢我");
-  assert.equal(narrative.status, "fallback");
-  assert.equal(narrative.handled, false);
+  assert.equal(parseMemberIdentityQuery("@1418509802 先说一句，她是不是喜欢我", group, mention, "99"), undefined);
   assert.equal(isMemberIdentityQuerySyntax("她是不是喜欢我"), false);
   assert.equal(isMemberIdentityQuerySyntax("@1418509802 她是不是喜欢我"), false);
   assert.equal(isMemberIdentityQuerySyntax("@1418509802 他是谁"), true);
@@ -192,6 +190,15 @@ test("directory duplicates, unknowns and explicit conflicting objects never gues
   assert.equal(answerIdentityCheck(parseIdentityCheck("@1418509802是不是鸡哥", group, mention, "99")!, group).reason, "same_qq");
   assert.equal(answerIdentityCheck(parseIdentityCheck("鸡哥是不是@429462108", group, [{ userId: "429462108", names: [], source: "mention" }], "99")!, group).reason, "different_qq");
   assert.equal(answerIdentityCheck(parseIdentityCheck("鸡哥是不是@1418509802", group, [], "99")!, group).handled, false, "typed @ alone cannot authorize identity mapping");
+});
+
+test("a quoted author does not turn questions about the message into identity checks", () => {
+  const reply = [{ userId: "20002", names: [], source: "reply" as const }];
+  const mention = [{ userId: "20003", names: [], source: "mention" as const }];
+  for (const text of ["这个统计是不是不包含某些渠道的调用量", "这份数据是否是按周汇总", "这条消息是不是少了一段", "是不是只按周汇总"]) {
+    assert.equal(parseMemberIdentityQuery(text, group, reply, "99", { directedByTrustedBotMention: true }), undefined, text);
+  }
+  assert.equal(parseIdentityCheck("@20003 这份数据是不是按周汇总", group, [...reply, ...mention], "99"), undefined);
 });
 
 test("directory refresh is bounded, propagates failure and ignores late completions", async () => {
