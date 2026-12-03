@@ -3,13 +3,25 @@ import type { MessageSegment } from "../types.js";
 export function memberEvaluationLabel(text: string, hasMemberTarget: boolean): string | undefined {
   const clean = text.normalize("NFKC").trim();
   const grouped = /^(?:请问(?:一下)?\s*|想问(?:一下)?\s*)?(?:群里|本群|我们群)(?:的)?\s*(.*)$/u.exec(clean);
-  if (!grouped && !hasMemberTarget) return undefined;
   const body = (grouped?.[1] ?? clean).trim();
   const who = /^(.*?)\s*(?:是谁|是哪位)[,，。？?\s]*(?:他|她|这位)?(?:的|有)?(?:什么样的|怎么样的|怎样的|什么)?(?:性格|脾气|人品|为人|作风|特点|印象)[?？。！!\s]*$/u.exec(body);
+  const traitQuestion = /^(.*?)\s*(?:是|有)(?:什么样的?|怎么样的?|怎样的?|什么|啥)(?:性格|脾气|为人|作风|特点|聊天风格|人品|印象)[?？。！!\s]*$/u.exec(body);
   const trait = /^(?:请(?:你)?\s*)?(?:说说|聊聊|评价(?:一下)?|介绍(?:一下)?)?\s*(.*?)\s*(?:的)?(?:性格|脾气|为人|作风|特点|聊天风格|人品|印象)(?:是|有)?(?:怎么样|怎样|如何|是什么样|什么样|好不好)?[?？。！!\s]*$/u.exec(body);
   const person = /^(.*?)\s*(?:是个?(?:什么样|怎样)的人|是个?什么人)[?？。！!\s]*$/u.exec(body);
-  const label = (who?.[1] ?? trait?.[1] ?? person?.[1])?.trim();
-  return label && /[。！？?，,]/u.test(label) ? undefined : label;
+  const evaluate = /^(?:请(?:你)?\s*)?(?:评价|锐评|点评|评一评)(?:一下)?\s*(.*?)[?？。！!\s]*$/u.exec(body);
+  const label = (who?.[1] ?? traitQuestion?.[1] ?? trait?.[1] ?? person?.[1] ?? evaluate?.[1])?.trim();
+  if (label === undefined || /[。！？?，,]/u.test(label)) return undefined;
+  if (grouped || hasMemberTarget || isMemberEvaluationPronoun(label) || looksLikeMemberName(label)) return label;
+  return undefined;
+}
+
+export function isMemberEvaluationPronoun(label: string): boolean {
+  return /^(?:他|她|这位(?:群友)?|那位(?:群友)?|这(?:个)?人|那(?:个)?人)$/u.test(label);
+}
+
+function looksLikeMemberName(label: string): boolean {
+  return /^[\p{Script=Han}·]{2,12}$/u.test(label) &&
+    !/^(?:这个|那个|这段|那段|这份|那份|这条|那条|我的|你的|我刚|你刚)|(?:方案|代码|作品|产品|设计|文章|图片|视频|电影|游戏|模型|软件|网站|功能|服务|品牌|公司|政策|观点|发言|内容|回答|表现)$/u.test(label);
 }
 
 export function memberEvaluationSupplement(text: string): string | undefined {

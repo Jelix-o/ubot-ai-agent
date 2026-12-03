@@ -2312,6 +2312,100 @@ test("unified replay: member clarifications accept scoped replies and member-onl
 
 const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.prepare("SELECT id, text, status, reply_to FROM outbox ORDER BY id").all() as Array<{ id: number; text: string; status: string; reply_to: string }>;
 
+test("member evaluation resumes from a rapid bare mention and remembers the verified member after restart", async t => {
+  const f = conversationReplay(t, {
+    manualIdentities: [{ userIds: ["20002"], names: ["成员甲"] }, { userIds: ["20003"], names: ["成员乙"] }],
+  });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [
+    { user_id: Number(USER_ID), card: "提问者" },
+    { user_id: 20002, card: "成员甲" }, { user_id: 20003, card: "成员乙" },
+    { user_id: 20004, card: "另一位提问者" },
+  ]);
+  const consumerKey = "member-evaluation-replay";
+  const createWorker = () => new WorkerApp({
+    dataDir: f.dataDir, sharedDb: f.db, botApp: f.bot, consumerKey,
+    isBlacklistedUser: async () => false,
+    requestUnderstandingRouter: {
+      async isConfigured() { return true; },
+      async classify(input) {
+        assert.match(input.sanitizedText, /新的话题/);
+        return { action: "chat", relation: "new", sourceRowIds: [input.sourceRowId], missingFields: [], modelId: "judge", model: "judge" };
+      },
+    },
+  });
+  const save = (message: ReturnType<typeof f.add>, memberId?: string) => {
+    if (memberId) {
+      (message.event.message as MessageSegment[]).push({ type: "at", data: { qq: memberId } });
+    }
+    f.db.db.prepare("UPDATE messages SET canonical_segments_json=? WHERE id=?").run(
+      serializeCanonicalMessageSegments(message.event.message) ?? null, message.input.sourceRowId,
+    );
+    return message.input.sourceRowId;
+  };
+  const drained = (sourceRowId: number) => waitFor(() =>
+    Number(f.db.db.prepare("SELECT watermark_id FROM consumers WHERE key=?").get(consumerKey)?.watermark_id) === sourceRowId);
+  const repo = new RequestIntentRepository(f.db);
+
+  for (const id of ["20002", "20003"]) {
+    f.add("我对比了两种方案", id, { passive: true });
+    f.add("这里还有一组测试结果", id, { passive: true });
+  }
+  const initial = save(f.add("评价一下陌生外号"));
+  const target = save(f.add("", USER_ID, { passive: true }), "20002");
+  const first = createWorker();
+  try {
+    first.start();
+    await drained(target);
+    assert.match(identityOutbox(f)[0]!.text, /没对上.*@/);
+    assert.match(identityOutbox(f)[1]!.text, /「成员甲」/);
+    assert.deepEqual(repo.get(target)?.result?.sourceRowIds, [initial, target]);
+    assert.equal(repo.get(target)?.result?.memberEvaluationTargetUserId, "20002");
+    assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20002");
+  } finally {
+    await first.stop();
+  }
+
+  const second = createWorker();
+  try {
+    second.start();
+    const interruption = save(f.add("笨蛋", USER_ID, { passive: true }));
+    const followup = save(f.add("他是什么性格"));
+    await drained(followup);
+    assert.equal(repo.get(interruption), undefined);
+    assert.deepEqual(repo.get(followup)?.result?.sourceRowIds, [target, followup]);
+    assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20002");
+    assert.equal(identityOutbox(f).length, 3);
+
+    const otherGroup = save(f.add("他是什么性格", USER_ID, { groupId: "67891" }));
+    await drained(otherGroup);
+    assert.equal(repo.get(otherGroup)?.result?.memberEvaluationTargetUserId, undefined);
+    const otherAsker = save(f.add("他是什么性格", "20004"));
+    await drained(otherAsker);
+    assert.equal(repo.get(otherAsker)?.result?.memberEvaluationTargetUserId, undefined);
+    assert.match(identityOutbox(f).at(-1)!.text, /哪位/);
+    const switchTarget = save(f.add("他是什么性格"), "20003");
+    await drained(switchTarget);
+    assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20003");
+
+    const expired = save(f.add("他是什么性格", USER_ID, { elapsed: 120_001 }));
+    await drained(expired);
+    assert.match(identityOutbox(f).at(-1)!.text, /哪位/);
+    const unrelated = save(f.add("换一个新的话题"));
+    await drained(unrelated);
+    const lateBareMention = save(f.add("", USER_ID, { passive: true }), "20002");
+    await drained(lateBareMention);
+    assert.equal(repo.get(lateBareMention), undefined);
+    const newQuestion = save(f.add("评价一下陌生外号"));
+    await drained(newQuestion);
+    const unrelatedShortText = save(f.add("笨蛋", USER_ID, { passive: true }));
+    await drained(unrelatedShortText);
+    assert.equal(repo.get(unrelatedShortText), undefined);
+    assert.equal(repo.get(newQuestion)?.result?.missingFields[0], "target");
+  } finally {
+    await second.stop();
+  }
+});
+
 test("identity replay: saved who queries skip topic/reply models and all profile reads, then publish through outbox", async t => {
   const memory = new Proxy({}, { get() { throw new Error("identity must not read member profiles"); } }) as TestBotOptions["groupMemoryStore"];
   const f = conversationReplay(t, { manualIdentities: replayIdentities, ambientGroupContextEnabled: false }, false, memory);

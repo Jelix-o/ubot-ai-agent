@@ -307,6 +307,7 @@ export interface AiIdentityContext {
   /** Explicitly requested, bounded group transcript evidence about one verified member. */
   recentGroupEvidence?: RecentGroupEvidenceMessage[];
   recentGroupEvidenceRequested?: boolean;
+  recentGroupEvidenceSampledByDay?: boolean;
   recentGroupEvidenceTargetUserId?: string;
   /** Short-lived, untrusted nearby group conversation used only for local references. */
   ambientGroupContext?: AmbientGroupContextMessage[];

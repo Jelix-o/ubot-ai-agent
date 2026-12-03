@@ -1846,6 +1846,7 @@ export class SharedDb {
       groupId: args.groupId,
       beforeSourceRowId: args.beforeSourceRowId,
       beforeOccurredAt: source.created_at,
+      memberBeforeOccurredAt: args.targetUserId ? source.created_at : undefined,
       sinceMs: args.sinceMs,
       targetUserId: args.targetUserId,
       excludedUserIds: args.excludedUserIds,
@@ -1900,10 +1901,9 @@ export class SharedDb {
     const memberTimeUpperBoundClause = args.memberBeforeOccurredAt === undefined
       ? ""
       : "AND created_at <= ?";
-    const memberRows = this.db
-      .prepare(
-        `SELECT 'member' AS role, msg_id AS message_id, user_id, text, images_json, sender_card, sender_nickname,
+    const memberQuery = `SELECT id, 'member' AS role, msg_id AS message_id, user_id, text, images_json, sender_card, sender_nickname,
                 created_at AS occurred_at
+                ${args.targetUserId ? ", ROW_NUMBER() OVER (PARTITION BY date(created_at / 1000, 'unixepoch', '+8 hours') ORDER BY created_at DESC, id DESC) AS day_rank" : ""}
            FROM messages
           WHERE group_id = ?
             AND id < ?
@@ -1919,9 +1919,12 @@ export class SharedDb {
               WHERE p.source_row_id = messages.id AND p.action = 'admin_command'
             )
             ${exclusionClause}
-          ORDER BY id DESC
-          LIMIT ?`,
-      )
+            ${args.targetUserId ? `AND trim(text, char(9) || char(10) || char(13) || ' ') <> ''
+            AND NOT EXISTS (SELECT 1 FROM retracted r WHERE r.msg_key = messages.group_id || ':' || messages.msg_id)` : ""}`;
+    const memberRows = this.db
+      .prepare(args.targetUserId
+        ? `SELECT * FROM (${memberQuery}) ORDER BY day_rank, occurred_at DESC, id DESC LIMIT ?`
+        : `${memberQuery} ORDER BY id DESC LIMIT ?`)
       .all(
         args.groupId,
         args.beforeSourceRowId,

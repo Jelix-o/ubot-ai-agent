@@ -2064,7 +2064,9 @@ function buildRecentGroupEvidenceContext(identityContext?: AiIdentityContext, pe
     const timestamp = formatEvidenceTimestamp(message.timestamp);
     const content = sanitizeEvidenceText(message.text).slice(0, 500);
     if (!content) continue;
-    const line = `  - [${timestamp}] ${speaker}: ${content}`;
+    const formatted = `  - [${timestamp}] ${speaker}: ${content}`;
+    // Keep all sampled days inside the overall evidence budget.
+    const line = identityContext.recentGroupEvidenceSampledByDay ? formatted.slice(0, 250) : formatted;
     if (usedChars + line.length > 8_000) break;
     selected.push(line);
     usedChars += line.length;

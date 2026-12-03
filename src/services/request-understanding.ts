@@ -16,6 +16,7 @@ export interface RequestUnderstanding {
   mediaSourceRowId?: number;
   mediaSourceRowIds?: number[];
   opinionAnchorRowId?: number;
+  memberEvaluationTargetUserId?: string;
   missingFields: RequestMissingField[];
   input?: string;
   time?: string;
@@ -196,6 +197,7 @@ export function validateRequestUnderstanding(value: unknown, input: RequestUnder
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request_intent_invalid_response");
   const item = value as Record<string, unknown>;
   const allowed = new Set(["action", "relation", "sourceRowIds", "mediaSourceRowId", "mediaSourceRowIds", "opinionAnchorRowId", "missingFields", "input", "time", "content", "avatarTarget", "period", "continuesPending"]);
+  if (hostDecision && item.action === "member_evaluation") allowed.add("memberEvaluationTargetUserId");
   if (Object.keys(item).some(key => !allowed.has(key)) || !REQUEST_ACTIONS.includes(item.action as RequestAction) || (item.action === "member_evaluation" && !hostDecision) ||
       !["new", "follow_up", "supplement"].includes(String(item.relation)) ||
       !Array.isArray(item.sourceRowIds) || item.sourceRowIds.length > 12 ||
@@ -203,6 +205,10 @@ export function validateRequestUnderstanding(value: unknown, input: RequestUnder
       item.missingFields.some(field => !REQUEST_MISSING_FIELDS.includes(field as RequestMissingField)) ||
       (item.mediaSourceRowIds !== undefined && (!Array.isArray(item.mediaSourceRowIds) || item.mediaSourceRowIds.length > 2)) ||
       (item.mediaSourceRowId !== undefined && !Number.isSafeInteger(item.mediaSourceRowId))) throw new Error("request_intent_invalid_response");
+  if (item.memberEvaluationTargetUserId !== undefined &&
+      (typeof item.memberEvaluationTargetUserId !== "string" || !/^\d+$/u.test(item.memberEvaluationTargetUserId))) {
+    throw new Error("request_intent_invalid_response");
+  }
   const sources = new Map(input.candidates.map(candidate => [candidate.id, candidate]));
   sources.set(input.sourceRowId, { id: input.sourceRowId, text: input.sanitizedText, attachmentCount: input.facts.attachmentCount });
   if (item.sourceRowIds.some(id => !Number.isSafeInteger(id) || !sources.has(id as number))) throw new Error("request_intent_invalid_evidence");

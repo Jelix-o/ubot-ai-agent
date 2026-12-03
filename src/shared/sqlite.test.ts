@@ -1089,6 +1089,41 @@ test("recent group evidence omits bot text whenever a member is excluded", (t) =
   db.close();
 });
 
+test("targeted member evidence samples across Beijing dates within the seven-day receipt window", t => {
+  const db = new SharedDb(tempDb(t));
+  const now = Date.parse("2026-08-18T00:05:00+08:00");
+  const day = 24 * 60 * 60 * 1_000;
+  const groupId = "10001";
+  const targetUserId = "20001";
+  const insert = (msgId: string, createdAt: number, overrides: Partial<Parameters<SharedDb["insertMessage"]>[0]> = {}) =>
+    db.insertMessage({ groupId, userId: targetUserId, selfId: "30001", msgId, msgTime: createdAt,
+      text: msgId, imagesJson: "[]", hasAtBot: false, isBotMsg: false, createdAt, ...overrides });
+  insert("expired", now - 7 * day, { msgTime: now - 1 });
+  insert("first-day", now - 7 * day + 1);
+  insert("middle-day", now - 3 * day);
+  insert("before-midnight", now - 6 * 60_000);
+  for (let index = 0; index < 40; index++) insert("today-" + index, now - 10_000 + index);
+  insert("retracted", now - 1_000);
+  db.markRetracted(groupId, "retracted", now - 500);
+  insert("photo", now - 900, { text: " ", imagesJson: '[{"url":"https://example.test/image"}]' });
+  insert("command", now - 800, { text: "#模型" });
+  insert("same-nickname-other-group", now - 700, { groupId: "10002" });
+  insert("other-member", now - 600, { userId: "20002" });
+  insert("future-receipt", now + 1);
+  const beforeSourceRowId = insert("source", now);
+  insert("after-source", now);
+
+  const query = { groupId, targetUserId, beforeSourceRowId, sinceMs: now - 7 * day + 1 };
+  const rows = db.listRecentGroupEvidence(query);
+  const optedOut = db.listRecentGroupEvidence({ ...query, excludedUserIds: [targetUserId] });
+  db.close();
+  assert.equal(rows.length, 30);
+  assert.deepEqual(rows.slice(0, 3).map(row => row.message_id), ["first-day", "middle-day", "before-midnight"]);
+  assert.deepEqual(rows.slice(3).map(row => row.message_id), Array.from({ length: 27 }, (_, index) => "today-" + (index + 13)));
+  assert.ok(rows.every(row => row.role === "member" && row.user_id === targetUserId));
+  assert.deepEqual(optedOut, []);
+});
+
 test("ambient group context uses the source receipt time and applies privacy and message filters", (t) => {
   const db = new SharedDb(tempDb(t));
   const now = 1_800_000_000_000;

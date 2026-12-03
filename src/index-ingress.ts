@@ -58,7 +58,7 @@ import {
 const BACKLOG_MAX_AGE_MS = 60_000;
 const TOKEN_BUCKET_MAX_PER_WINDOW = 6;
 const TOKEN_BUCKET_WINDOW_MS = 10_000;
-const RETRACTED_TTL_MS = 24 * 60 * 60 * 1000;
+const POKE_EVENT_TTL_MS = 24 * 60 * 60 * 1000;
 const BOT_MESSAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const EMITTER_POLL_MS = 400;
 const EMITTER_BATCH_SIZE = 20;
@@ -787,8 +787,8 @@ export class IngressApp {
       this.metrics.inc("outbox_stalled_delivery_quarantined", stalledOutbox);
       logWarn("Quarantined delivery-ambiguous outbox rows after a stalled send.", { stalledOutbox });
     }
-    this.sharedDb.db.prepare("DELETE FROM poke_events WHERE created_at < ?").run(now - RETRACTED_TTL_MS);
-    this.sharedDb.pruneRetracted(now - RETRACTED_TTL_MS);
+    this.sharedDb.db.prepare("DELETE FROM poke_events WHERE created_at < ?").run(now - POKE_EVENT_TTL_MS);
+    this.sharedDb.pruneRetracted(now - BOT_MESSAGE_TTL_MS);
     this.sharedDb.pruneBotMessages(now - BOT_MESSAGE_TTL_MS);
   }
 }

@@ -19,6 +19,8 @@ export class RequestIntentRepository {
           (value.mediaSourceRowId === undefined || Number.isSafeInteger(value.mediaSourceRowId)) &&
           (value.mediaSourceRowIds === undefined || (Array.isArray(value.mediaSourceRowIds) && value.mediaSourceRowIds.length <= 2 && value.mediaSourceRowIds.every(Number.isSafeInteger))) &&
           (value.opinionAnchorRowId === undefined || Number.isSafeInteger(value.opinionAnchorRowId)) &&
+          (value.memberEvaluationTargetUserId === undefined || (value.action === "member_evaluation" && value.modelId === "host" &&
+            typeof value.memberEvaluationTargetUserId === "string" && /^\d+$/u.test(value.memberEvaluationTargetUserId))) &&
           typeof value.modelId === "string" && typeof value.model === "string") {
         const mediaSourceRowIds = requestMediaSourceRowIds(value);
         const normalized = { ...value } as RequestUnderstanding;
@@ -50,12 +52,12 @@ export class RequestIntentRepository {
       // before that wait to authorize a lease that has since expired.
       const completedAt = now ?? Date.now();
       const source = this.shared.db.prepare("SELECT text FROM messages WHERE id=?").get(sourceRowId) as { text: string } | undefined;
-      if (!source?.text.trim() && result.sourceRowIds.some(id => id !== sourceRowId && this.shared.db.prepare("SELECT 1 FROM request_intent_evidence WHERE evidence_row_id=? AND source_row_id<>?").get(id, sourceRowId))) {
+      if (result.action !== "member_evaluation" && !source?.text.trim() && result.sourceRowIds.some(id => id !== sourceRowId && this.shared.db.prepare("SELECT 1 FROM request_intent_evidence WHERE evidence_row_id=? AND source_row_id<>?").get(id, sourceRowId))) {
         result = { action: "chat", relation: "new", sourceRowIds: [sourceRowId], missingFields: [], modelId: "host", model: "host" };
       }
       const changed = Number(this.shared.db.prepare("UPDATE request_intent_routes SET status='classified',result_json=?,lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE source_row_id=? AND status='classifying' AND lease_token=? AND lease_expires_at>?")
         .run(JSON.stringify(result), completedAt, sourceRowId, token, completedAt).changes) === 1;
-      if (changed && !result.missingFields.length && result.action !== "clarify") this.consume(sourceRowId, result.sourceRowIds);
+      if (changed && !result.missingFields.length && result.action !== "clarify" && result.action !== "member_evaluation") this.consume(sourceRowId, result.sourceRowIds);
       this.shared.db.exec("COMMIT");
       return changed;
     } catch (error) { this.shared.db.exec("ROLLBACK"); throw error; }
@@ -118,9 +120,28 @@ export class RequestIntentRepository {
     }
     return result.reverse();
   }
-  recordMemberEvaluationOutcome(sourceRowId: number, waiting: boolean): void {
-    this.shared.db.prepare("UPDATE request_intent_routes SET result_json=json_set(result_json,'$.missingFields',json(?)) WHERE source_row_id=? AND execution_status='running' AND json_extract(result_json,'$.action')='member_evaluation'")
-      .run(waiting ? '["target"]' : "[]", sourceRowId);
+  recordMemberEvaluationOutcome(sourceRowId: number, outcome?: "waiting" | { targetUserId: string }): void {
+    this.shared.db.prepare(`UPDATE request_intent_routes SET result_json=json_patch(result_json, ?)
+      WHERE source_row_id=? AND execution_status='running' AND json_extract(result_json,'$.action')='member_evaluation'`)
+      .run(JSON.stringify({
+        missingFields: outcome === "waiting" ? ["target"] : [],
+        memberEvaluationTargetUserId: typeof outcome === "object" ? outcome.targetUserId : null,
+      }), sourceRowId);
+  }
+
+  latestMemberEvaluation(message: IngressMessageRow): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+    const row = this.shared.db.prepare(`SELECT m.* FROM messages m
+      LEFT JOIN request_intent_routes q ON q.source_row_id=m.id
+      WHERE m.group_id=? AND m.user_id=? AND m.id<? AND m.created_at BETWEEN ? AND ?
+        AND m.processable=1 AND m.is_bot_msg=0 AND (q.source_row_id IS NOT NULL OR m.has_at_bot=1 OR EXISTS (
+          SELECT 1 FROM bot_messages b WHERE b.group_id=m.group_id AND b.msg_id=m.reply_to
+        ))
+      ORDER BY m.id DESC LIMIT 1`).get(message.group_id, message.user_id, message.id,
+      message.created_at - PENDING_REQUEST_TTL_MS, message.created_at) as unknown as IngressMessageRow | undefined;
+    const result = row && this.get(row.id)?.result;
+    if (row && result?.action === "member_evaluation" && result.modelId === "host" && !this.shared.isRetracted(row.group_id, row.msg_id)) {
+      return { row, result };
+    }
   }
 
   quotedMemberEvaluation(message: IngressMessageRow, replyId: string): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
@@ -138,9 +159,11 @@ export class RequestIntentRepository {
     for (const evidenceId of evidenceIds) if (evidenceId !== sourceRowId) this.shared.db.prepare("INSERT OR IGNORE INTO request_intent_evidence(source_row_id,evidence_row_id) VALUES(?,?)").run(sourceRowId, evidenceId);
   }
   pending(groupId: string, userId: string, now: number): { sourceRowId: number; result: RequestUnderstanding } | undefined {
-    const row = this.shared.db.prepare("SELECT source_row_id FROM request_intent_pending WHERE group_id=? AND user_id=? AND expires_at>?").get(groupId, userId, now) as { source_row_id: number } | undefined;
+    const row = this.shared.db.prepare(`SELECT p.source_row_id,m.msg_id FROM request_intent_pending p
+      JOIN messages m ON m.id=p.source_row_id AND m.group_id=p.group_id AND m.user_id=p.user_id
+      WHERE p.group_id=? AND p.user_id=? AND p.expires_at>? AND m.created_at<=?`).get(groupId, userId, now, now) as { source_row_id: number; msg_id: string } | undefined;
     const result = row && this.get(row.source_row_id)?.result;
-    return row && result && !this.shared.isRetracted(groupId, (this.shared.db.prepare("SELECT msg_id FROM messages WHERE id=?").get(row.source_row_id) as { msg_id: string }).msg_id) ? { sourceRowId: row.source_row_id, result } : undefined;
+    return row && result && !this.shared.isRetracted(groupId, row.msg_id) ? { sourceRowId: row.source_row_id, result } : undefined;
   }
   settle(
     groupId: string, userId: string, sourceRowId: number, waiting: boolean, createdAt: number,

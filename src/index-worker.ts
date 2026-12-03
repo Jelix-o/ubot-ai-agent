@@ -1,7 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
-import { isIncompleteLivestreamQuestion, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, structuredRequestText } from "./services/member-evaluation-request.js";
 import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
@@ -284,8 +284,9 @@ export class WorkerApp {
         if (this.pendingAvatarTargetSupplement(message as IngressMessageRow)) {
           return `${message.group_id}:image:${message.user_id}`;
         }
-        if (await this.canUnderstandRequest(message as IngressMessageRow)) {
-          this.requestFeedback.track(message.id, "task");
+        const understandingLane = await this.canUnderstandRequest(message as IngressMessageRow, true);
+        if (understandingLane) {
+          if (understandingLane === "ready") this.requestFeedback.track(message.id, "task");
           return `${message.group_id}:request-intent:${message.user_id}`;
         }
         // Queue selection must stay local and bounded. A candidate gets an
@@ -702,7 +703,7 @@ export class WorkerApp {
    * platform segment. Continuous edits are separately authorized by a live
    * generated-image receipt in the same group.
    */
-  private async canUnderstandRequest(message: IngressMessageRow): Promise<boolean> {
+  private async canUnderstandRequest(message: IngressMessageRow, selectingQueue = false): Promise<false | "ready" | "staged"> {
     if (!this.options.requestUnderstandingRouter || message.text.trimStart().startsWith("#") || await this.options.botApp.isSystemCommand(message.text)) return false;
     if (this.options.requestUnderstandingRouter.isEnabled && !await this.options.requestUnderstandingRouter.isEnabled()) return false;
     // A bare real @ or self word after the avatar-target clarification must
@@ -718,16 +719,28 @@ export class WorkerApp {
     const realAt = segments?.some(segment => typeof segment !== "string" && segment.type === "at" && String(segment.data?.qq) === this.options.botApp.getBotQq());
     const reply = segments?.some(segment => typeof segment !== "string" && segment.type === "reply" && String(segment.data?.id) === message.reply_to);
     const text = segments ? structuredRequestText(segments) : "";
-    const pending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
-    if (!realAt && !(reply && this.sharedDb.isKnownBotMessage(message.group_id, message.reply_to))) {
-      if (!pending) return false;
-      if (pending.result.action === "member_evaluation" && (!segments || !(memberEvaluationSupplement(text) || (reply && !text) || isPendingCancellation(text)))) return false;
-    }
     const parsed = segments ? parseGroupMessage(segments, this.options.botApp.getBotQq()) : undefined;
-    if (!(segments && memberEvaluationLabel(text, Boolean(parsed?.verifiedMentionUserIds.length || parsed?.replyMessageId)) !== undefined) &&
+    const targetOnly = Boolean(parsed?.verifiedMentionUserIds.some(id => /^\d+$/u.test(id)) && !text && !parsed.images.length);
+    const pending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
+    const repliesToBot = Boolean(reply && this.sharedDb.isKnownBotMessage(message.group_id, message.reply_to));
+    let stagedOnly = false;
+    if (!realAt && !repliesToBot) {
+      // Queue a possible bare @ behind the addressed request even when both
+      // arrive in one poll. Check the persisted clarification again at dispatch.
+      const memberWait = pending?.result.action === "member_evaluation" &&
+        this.requestIntents.latestMemberEvaluation(message)?.row.id === pending.sourceRowId;
+      if (!pending || (pending.result.action === "member_evaluation" &&
+          !(memberWait && (targetOnly || (reply && !text) || isPendingCancellation(text))))) {
+        if (!(selectingQueue && targetOnly)) return false;
+        stagedOnly = true;
+      }
+    }
+    const hasMemberTarget = Boolean(parsed?.verifiedMentionUserIds.some(id => /^\d+$/u.test(id)) || (reply && !repliesToBot));
+    if (!(segments && memberEvaluationLabel(text, hasMemberTarget) !== undefined) &&
         await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) return false;
     if (/^(?:你好|嗨|在吗|早|晚安|谢谢|好的)[!！?？。\s]*$/u.test(message.text.trim())) return false;
-    return (await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message))).allowed;
+    if (!(await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message))).allowed) return false;
+    return stagedOnly ? "staged" : "ready";
   }
 
   private async understandRequest(message: IngressMessageRow): Promise<RequestUnderstanding | undefined> {
@@ -788,29 +801,38 @@ export class WorkerApp {
     }
     const canonical = restoreCanonicalMessageSegments(message.canonical_segments_json);
     const plainText = canonical ? structuredRequestText(canonical) : message.text.trim();
-    const trustedMemberMentions = canonical ? parsed.verifiedMentionUserIds : [];
+    const trustedMemberMentions = canonical ? parsed.verifiedMentionUserIds.filter(id => /^\d+$/u.test(id)) : [];
     const targetOnly = Boolean(trustedMemberMentions.length) && !plainText && !input.facts.attachmentCount;
+    const memberReply = Boolean(parsed.replyMessageId && !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId));
     const evaluationLabel = !input.facts.attachmentCount && canonical && (parsed.hasAtBot || parsed.replyMessageId)
-      ? memberEvaluationLabel(plainText, Boolean(trustedMemberMentions.length || parsed.replyMessageId)) : undefined;
+      ? memberEvaluationLabel(plainText, Boolean(trustedMemberMentions.length) || memberReply) : undefined;
+    const pronounFollowUp = evaluationLabel !== undefined && isMemberEvaluationPronoun(evaluationLabel) &&
+      !trustedMemberMentions.length;
     const quotedEvaluation = policy.includeRecent && parsed.replyMessageId
       ? this.requestIntents.quotedMemberEvaluation(message, parsed.replyMessageId) : undefined;
-    const pendingEvaluation = policy.includeRecent && pending?.result.action === "member_evaluation" ? pending : undefined;
-    const supplement = Boolean(canonical && !input.facts.attachmentCount && (targetOnly || memberEvaluationSupplement(plainText) ||
-      (!plainText && parsed.replyMessageId && !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId))));
-    const evaluationAnchor = supplement && (quotedEvaluation && (quotedEvaluation.result.missingFields.length || targetOnly)
-      ? quotedEvaluation.row.id
-      : !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId) ? pendingEvaluation?.sourceRowId : undefined);
-    const evaluationAnchorRow = evaluationAnchor
-      ? quotedEvaluation?.row.id === evaluationAnchor ? quotedEvaluation.row
-        : this.sharedDb.db.prepare("SELECT * FROM messages WHERE id=? AND group_id=?").get(evaluationAnchor, message.group_id) as unknown as IngressMessageRow | undefined
-      : undefined;
-    const allowedEvaluationAnchor = evaluationAnchorRow && !policy.excludedUserIds.includes(evaluationAnchorRow.user_id);
+    const supplement = canonical && !input.facts.attachmentCount && (targetOnly ||
+      Boolean(!plainText && memberReply) ||
+      Boolean(quotedEvaluation && memberEvaluationSupplement(plainText)));
+    const needsPendingEvaluation = supplement && pending?.result.action === "member_evaluation" &&
+      (!parsed.replyMessageId || memberReply);
+    const latestEvaluation = policy.includeRecent && (needsPendingEvaluation || (pronounFollowUp && !parsed.replyMessageId))
+      ? this.requestIntents.latestMemberEvaluation(message) : undefined;
+    const pendingEvaluation = needsPendingEvaluation && latestEvaluation?.row.id === pending?.sourceRowId
+      ? latestEvaluation : undefined;
+    const continuation = pronounFollowUp && (parsed.replyMessageId ? quotedEvaluation : latestEvaluation);
+    const inheritedEvaluation = continuation && continuation.row.user_id === message.user_id &&
+      continuation.result.memberEvaluationTargetUserId ? continuation : undefined;
+    const evaluationAnchor = inheritedEvaluation ??
+      (supplement && quotedEvaluation && (quotedEvaluation.result.missingFields.length || targetOnly) ? quotedEvaluation : undefined) ??
+      pendingEvaluation;
+    const evaluationAnchorRow = evaluationAnchor && !policy.excludedUserIds.includes(evaluationAnchor.row.user_id)
+      ? evaluationAnchor.row : undefined;
     const quoteTextRow = canonical && parsed.replyMessageId ? offered.find(row => row.msg_id === parsed.replyMessageId && row.text.trim() && !parseImages(row.images_json).length) : undefined;
     const host = { sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" } satisfies Pick<RequestUnderstanding, "sourceRowIds" | "missingFields" | "modelId" | "model">;
     let result: RequestUnderstanding;
-    if (evaluationLabel !== undefined || allowedEvaluationAnchor) {
-      result = { ...host, action: "member_evaluation", relation: allowedEvaluationAnchor ? "supplement" : "new",
-        sourceRowIds: allowedEvaluationAnchor ? [evaluationAnchorRow.id, message.id] : host.sourceRowIds };
+    if (evaluationLabel !== undefined || evaluationAnchorRow) {
+      result = { ...host, action: "member_evaluation", relation: evaluationAnchorRow ? inheritedEvaluation ? "follow_up" : "supplement" : "new",
+        sourceRowIds: evaluationAnchorRow ? [evaluationAnchorRow.id, message.id] : host.sourceRowIds };
     } else if (targetOnly || (canonical && parsed.hasAtBot && isIncompleteLivestreamQuestion(plainText))) {
       result = { ...host, action: "chat", relation: "new" };
     } else if (canonical && parsed.hasAtBot && !plainText && !input.facts.attachmentCount &&
@@ -975,8 +997,14 @@ export class WorkerApp {
           await this.options.botApp.handleGroupMessage(natural.event, controller.signal, undefined, { imageRequestSourceRowId: message.id, naturalImageRequest: natural.request, naturalImageRoutingDecided: true, hasTrustedBotMention: natural.hasTrustedBotMention, hasTrustedReply: natural.hasTrustedReply, replyIsGeneratedImage: natural.replyIsGeneratedImage });
         }
       } else if (understanding.action === "member_evaluation") {
-        waiting = await this.options.botApp.handleMemberEvaluation(this.buildEvent(message), message.id, understanding.relation === "supplement", controller.signal) === "waiting";
-        this.requestIntents.recordMemberEvaluationOutcome(message.id, waiting);
+        const inheritedTargetUserId = understanding.relation === "follow_up" && evidence[0]
+          ? this.requestIntents.get(evidence[0].id)?.result?.memberEvaluationTargetUserId : undefined;
+        const outcome = await this.options.botApp.handleMemberEvaluation(this.buildEvent(message), {
+          sourceRowId: message.id, receivedAt: message.created_at,
+          supplement: understanding.relation === "supplement", inheritedTargetUserId,
+        }, controller.signal);
+        waiting = outcome === "waiting";
+        this.requestIntents.recordMemberEvaluationOutcome(message.id, outcome || undefined);
       } else if (conversation) {
         const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
         const plain = segments ? structuredRequestText(segments) : message.text.trim();
@@ -1002,13 +1030,10 @@ export class WorkerApp {
       }
       });
       const previousPending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
-      const preserveMemberWait = previousPending?.result.action === "member_evaluation" && understanding.action !== "member_evaluation" && !waiting && !cancellation;
-      if (!preserveMemberWait) {
-        waiting = this.requestIntents.settle(
-          message.group_id, message.user_id, message.id, waiting, message.created_at, imageAction ? Date.now() : undefined,
-        ) && waiting;
-        if (previousPending && previousPending.sourceRowId < message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
-      }
+      waiting = this.requestIntents.settle(
+        message.group_id, message.user_id, message.id, waiting, message.created_at, imageAction ? Date.now() : undefined,
+      ) && waiting;
+      if (previousPending && previousPending.sourceRowId < message.id) this.requestFeedback.settleWaiting(previousPending.sourceRowId);
       if (!waiting) this.requestIntents.consume(message.id, understanding.action === "member_evaluation" ? [message.id] : understanding.sourceRowIds);
       this.requestFeedback.finish(message.id);
       if (waiting) this.requestFeedback.wait(message.id);
