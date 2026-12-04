@@ -1,7 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
-import { isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
 import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
@@ -763,6 +763,14 @@ export class WorkerApp {
     const policy = await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message));
     const pending = this.requestIntents.pending(message.group_id, message.user_id, message.created_at);
     const parsed = parseGroupMessage(this.buildEvent(message).message, this.options.botApp.getBotQq());
+    const canonical = restoreCanonicalMessageSegments(message.canonical_segments_json);
+    const plainText = canonical ? structuredRequestText(canonical) : message.text.trim();
+    const addressedWorkProfileQuestion = canonical && (parsed.hasAtBot || parsed.replyMessageId) && parseMemberWorkProfileQuestion(plainText);
+    const correction = canonical && parsed.hasAtBot && !parsed.images.length && !parsed.verifiedMentionUserIds.length &&
+      parseMemberWorkProfileCorrection(plainText);
+    const priorWorkProfile = correction && policy.includeRecent && !saved?.result
+      ? this.requestIntents.latestAddressedMessage(message) : undefined;
+    const workProfileAnchor = priorWorkProfile && parseMemberWorkProfileQuestion(priorWorkProfile.text) ? priorWorkProfile : undefined;
     const explicitSelfFollowUp = isExplicitSelfFollowUp(message.text);
     const rows = policy.includeRecent
       ? explicitSelfFollowUp ? this.requestIntents.followUpCandidates(message) : this.requestIntents.candidates(message)
@@ -812,8 +820,6 @@ export class WorkerApp {
         return { action: "clarify", relation: "new", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host", unavailable: true };
       }
     }
-    const canonical = restoreCanonicalMessageSegments(message.canonical_segments_json);
-    const plainText = canonical ? structuredRequestText(canonical) : message.text.trim();
     const trustedMemberMentions = canonical ? parsed.verifiedMentionUserIds.filter(id => /^\d+$/u.test(id)) : [];
     const targetOnly = Boolean(trustedMemberMentions.length) && !plainText && !input.facts.attachmentCount;
     const memberReply = Boolean(parsed.replyMessageId && !this.sharedDb.isKnownBotMessage(message.group_id, parsed.replyMessageId));
@@ -843,7 +849,10 @@ export class WorkerApp {
     const quoteTextRow = canonical && parsed.replyMessageId ? offered.find(row => row.msg_id === parsed.replyMessageId && row.text.trim() && !parseImages(row.images_json).length) : undefined;
     const host = { sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" } satisfies Pick<RequestUnderstanding, "sourceRowIds" | "missingFields" | "modelId" | "model">;
     let result: RequestUnderstanding;
-    if (evaluationLabel !== undefined || evaluationAnchorRow) {
+    if (addressedWorkProfileQuestion || workProfileAnchor) {
+      result = { ...host, action: "chat", relation: workProfileAnchor ? "follow_up" : "new",
+        sourceRowIds: workProfileAnchor ? [workProfileAnchor.id, message.id] : host.sourceRowIds };
+    } else if (evaluationLabel !== undefined || evaluationAnchorRow) {
       result = { ...host, action: "member_evaluation", relation: evaluationAnchorRow ? inheritedEvaluation ? "follow_up" : "supplement" : "new",
         sourceRowIds: evaluationAnchorRow ? [evaluationAnchorRow.id, message.id] : host.sourceRowIds };
     } else if (targetOnly || (canonical && parsed.hasAtBot && isIncompleteLivestreamQuestion(plainText))) {
@@ -884,7 +893,7 @@ export class WorkerApp {
     const explicitOpinions = explicitSelfFollowUp ? opinionContextCandidates(input) : [];
     if (explicitSelfFollowUp && !parsed.replyMessageId && !input.facts.attachmentCount && explicitOpinions.length !== 1 && !result.opinionAnchorRowId) {
       result = { action: "clarify", relation: "follow_up", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" };
-    } else if (result.action !== "member_evaluation" && !targetOnly) {
+    } else if (result.action !== "member_evaluation" && !targetOnly && !addressedWorkProfileQuestion && !workProfileAnchor) {
       result = retainRequestContext(result, input);
     }
     // A new independent question cannot inherit old text merely because it was offered.
@@ -1033,7 +1042,16 @@ export class WorkerApp {
           if (route) this.contextRepository.orchestration.setTaskStatus(message.id, "running");
           const event = this.buildEvent(message);
           const effective = !message.text.trim() ? { ...event, message: [...(Array.isArray(event.message) ? event.message : []), { type: "text" as const, data: { text: understanding.action === "chat" && parsed?.replyMessageId ? "回应我引用的内容。" : `请结合我刚发的内容回应：\n${sourceText || "[图片消息]"}` } }] } : event;
-          await this.options.botApp.handleGroupMessage(effective, controller.signal, route, { naturalImageRoutingDecided: true, allowReplyWithoutMention: true, requestUnderstanding: understanding });
+          const correction = understanding.modelId === "host" && understanding.action === "chat" &&
+            understanding.relation === "follow_up" && parsed?.hasAtBot && !parsed.images.length && !parsed.verifiedMentionUserIds.length
+            ? parseMemberWorkProfileCorrection(plain) : undefined;
+          const previousWorkQuestion = correction && evidence[0]?.user_id === message.user_id
+            ? parseMemberWorkProfileQuestion(evidence[0].text) : undefined;
+          await this.options.botApp.handleGroupMessage(effective, controller.signal, route, {
+            naturalImageRoutingDecided: true, allowReplyWithoutMention: true, requestUnderstanding: understanding,
+            memberWorkProfileCorrection: correction && previousWorkQuestion
+              ? { ...correction, question: previousWorkQuestion.question } : undefined,
+          });
           if (route) this.contextRepository.orchestration.setTaskStatus(message.id, "awaiting_delivery");
         }
       } else {

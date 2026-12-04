@@ -1,5 +1,24 @@
 import type { MessageSegment } from "../types.js";
 
+const EMPLOYER_QUESTION = "(?:的)?(?:(?:就职|任职|供职)于|(?:目前)?在)?(?:哪(?:一)?家(?:公司|企业|单位)(?:上班|工作|任职|就职)?|(?:公司|单位)(?:是)?哪(?:一)?家)";
+const PAY_QUESTION = "(?:的)?(?:月薪|年薪|工资|薪资|薪水|收入|税前月薪|税后月薪)(?:是|有|大概)?(?:多少|几[千万])";
+const WORK_PROFILE_FIELD = new RegExp("^(?:" + EMPLOYER_QUESTION + "|" + PAY_QUESTION + ")$", "u");
+const WORK_PROFILE_QUESTION = new RegExp("^([^，。!?]{0,24}?)(" + EMPLOYER_QUESTION + "|" + PAY_QUESTION + ")$", "u");
+
+export function parseMemberWorkProfileQuestion(text: string): { subject: string; question: string } | undefined {
+  const clean = text.normalize("NFKC").trim().replace(/^(?:请问|想问一下)[,，\s]*/u, "").replace(/[\s?？。！!]+$/u, "");
+  const [first, ...rest] = clean.split(/[,，、；;]|以及/u).map(part => part.trim());
+  if (!first || /^(?:我不知道|我不清楚|听说|他[问说]|她[问说]|有人[问说]|解释|科普)/u.test(first)) return undefined;
+  const match = WORK_PROFILE_QUESTION.exec(first);
+  if (!match || !rest.every(part => WORK_PROFILE_FIELD.test(part))) return undefined;
+  return { subject: match[1]!.trim(), question: [match[2]!.replace(/^的/u, ""), ...rest].join("，") };
+}
+
+export function parseMemberWorkProfileCorrection(text: string): { subject: string; userId: string } | undefined {
+  const match = /^(?:不是[^，,。!?]{1,24}[，,]\s*)?(?:是|我说的是)\s*([\p{L}\p{N}_· -]{1,24}?)\s*QQ\s*[:：]?\s*(\d{5,12})[。！!]?$/iu.exec(text.normalize("NFKC").trim());
+  return match ? { subject: match[1]!.trim(), userId: match[2]! } : undefined;
+}
+
 export function memberEvaluationLabel(text: string, hasMemberTarget: boolean): string | undefined {
   const clean = text.normalize("NFKC").trim();
   const grouped = /^(?:请问(?:一下)?\s*|想问(?:一下)?\s*)?(?:群里|本群|我们群)(?:的)?\s*(.*)$/u.exec(clean);

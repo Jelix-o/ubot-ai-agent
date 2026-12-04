@@ -84,7 +84,7 @@ import {
 } from "./services/private-enterprise-ranking.js";
 import { GroupTranscriptService } from "./services/group-transcript-service.js";
 import type { BufferedMessage, LiveChatService } from "./services/live-chat-service.js";
-import { isMemberEvaluationPronoun, memberEvaluationLabel, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isMemberEvaluationPronoun, memberEvaluationLabel, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
 import { buildGroupMemberProfiles } from "./services/member-profile-service.js";
 import {
   isDeicticImagePersonQuestion,
@@ -425,6 +425,7 @@ export interface MessageReceipt {
 }
 
 interface MessageInteractionContext {
+  memberWorkProfileCorrection?: { subject: string; userId: string; question: string };
   interactionTargets: AiInteractionTarget[];
   /**
    * Free-form candidate tokens from the source message. They are deliberately
@@ -506,6 +507,7 @@ export interface ConversationRuntimeStore {
 
 interface HandleGroupMessageOptions {
   requestUnderstanding?: RequestUnderstanding;
+  memberWorkProfileCorrection?: MessageInteractionContext["memberWorkProfileCorrection"];
   /**
    * Granted only by the worker after its receipt-table check has established
    * that the incoming reply quotes one of this bot's own group messages.
@@ -1409,6 +1411,7 @@ export class BotApplication {
       event.sender?.card,
       event.sender?.nickname,
     );
+    messageContext.memberWorkProfileCorrection = options.memberWorkProfileCorrection;
     // Random reactions are intentionally limited to messages that are text
     // only. A vision turn can already return or discuss an image; appending an
     // unrelated meme there makes the response noisy and breaks the normal
@@ -1593,7 +1596,10 @@ export class BotApplication {
     const group = await this.groupConfigService.getGroup(input.groupId);
     if (!group || group.enabled === false || !this.isCapabilityEnabled("conversation") || (group.blacklistedUserIds ?? []).includes(input.userId)) return undefined;
     const store = repository.orchestration;
-    if (!store || isMemberProfileQueryRequest(input.text)) return this.conversationContextRouter.resolve(input);
+    if (!store || isMemberProfileQueryRequest(input.text) ||
+        (understanding?.modelId === "host" && understanding.relation === "follow_up" && parseMemberWorkProfileCorrection(input.text))) {
+      return this.conversationContextRouter.resolve(input);
+    }
     const now = store.sourceReceivedAt(input.sourceRowId) ?? input.nowMs ?? Date.now();
     const excluded = [...(group.blacklistedUserIds ?? []), ...(group.memoryDisabledUserIds ?? [])];
     // Resolve the explicit quote before the identity shortcut can discard it.
@@ -4225,20 +4231,27 @@ export class BotApplication {
     const conversationStartedAt = Date.now();
     const currentMessageHasImages = images.length > 0;
     let normalizedUserInput = userInput.trim() || "[图片消息]";
+    const correction = messageContext.memberWorkProfileCorrection;
+    if (correction) normalizedUserInput = correction.subject + correction.question;
     // Determine this before reading the causal branch. A profile request is
     // intentionally isolated from prior conversation text even when it later
     // resolves through an @, quoted message, or saved alias.
     const explicitProfileTargetUserIds = collectEvaluationTargetUserIds(messageContext.interactionTargets, this.botQq);
     const memberQueryText = normalizedUserInput.replace(/@(\d+)\b/gu, (token, id: string) =>
       explicitProfileTargetUserIds.includes(id) ? "" : token).trim();
-    const profileQuestionIntent = isMemberProfileQueryRequest(memberQueryText);
-    const profileAliasResolution = profileQuestionIntent
+    const workProfile = correction ?? parseMemberWorkProfileQuestion(memberQueryText);
+    const profileQuestionIntent = Boolean(workProfile) || isMemberProfileQueryRequest(memberQueryText);
+    const profileAliasResolution = workProfile
+      ? resolveSavedAliasEvaluationTarget(groupConfig, workProfile.subject, true)
+      : profileQuestionIntent
       ? resolveSavedAliasEvaluationTarget(groupConfig, normalizedUserInput)
       : { status: "none" as const };
-    const selfProfileQuery = profileQuestionIntent && /^(?:请(?:你)?|说说|讲讲|介绍(?:一下)?|告诉我)?(?:我|本人|自己)(?:的|常用|最|爱|喜欢|有|做|说话|聊天)/u.test(memberQueryText.replace(/\s+/gu, ""));
+    const selfProfileQuery = workProfile
+      ? !correction && /^(?:我|本人|自己)$/u.test(workProfile.subject)
+      : profileQuestionIntent && /^(?:请(?:你)?|说说|讲讲|介绍(?:一下)?|告诉我)?(?:我|本人|自己)(?:的|常用|最|爱|喜欢|有|做|说话|聊天)/u.test(memberQueryText.replace(/\s+/gu, ""));
     const memberProfileQueryIntent = profileQuestionIntent && (
       selfProfileQuery || explicitProfileTargetUserIds.length > 0 || profileAliasResolution.status !== "none" ||
-      isUnresolvedMemberProfileQuery(memberQueryText)
+      Boolean(workProfile) || isUnresolvedMemberProfileQuery(memberQueryText)
     );
     const sourceRowId = messageContext.sourceMessageId
       ? this.conversationContextRepository?.getSourceRowId?.(
@@ -4285,7 +4298,7 @@ export class BotApplication {
     const visualIdentityInstruction = visualImagePersonQuery
       ? "用户在问图中人物。只能根据图片可见内容回答；无法可靠确认身份时直接说明看不出来。不得把发图者、引用作者、群成员名片或外号当作图中人物。"
       : undefined;
-    const identityQuery = visualImagePersonQuery
+    const identityQuery = visualImagePersonQuery || memberProfileQueryIntent
       ? undefined
       : parseMemberIdentityQuery(normalizedUserInput, groupConfig, messageContext.interactionTargets, this.botQq, {
         directedByTrustedBotMention: options.hasTrustedBotMention === true,
@@ -4568,6 +4581,7 @@ export class BotApplication {
       ? resolveSavedAliasEvaluationTarget(groupConfig, normalizedUserInput)
       : { status: "none" as const };
     const profileTargetConflict = memberProfileQueryRequested && (
+      (correction && (savedAliasResolution.status !== "resolved" || savedAliasResolution.target.userId !== correction.userId)) ||
       (selfProfileQuery && (explicitEvaluationTargetUserIds.some(id => id !== userId) ||
         (savedAliasResolution.status === "resolved" && savedAliasResolution.target.userId !== userId))) ||
       (savedAliasResolution.status === "resolved" && explicitEvaluationTargetUserIds.length > 0 &&
@@ -4682,7 +4696,7 @@ export class BotApplication {
     const targetPrivacyOptedOut = targetedGroupEvidenceRequested &&
       (groupConfig.memoryDisabledUserIds ?? []).includes(evaluationTargetUserIds[0]!);
     const memberProfileTargetPrivacyOptedOut = targetedMemberProfileRequested &&
-      (groupConfig.memoryDisabledUserIds ?? []).includes(evaluationTargetUserIds[0]!);
+      [...(groupConfig.memoryDisabledUserIds ?? []), ...(groupConfig.blacklistedUserIds ?? [])].includes(evaluationTargetUserIds[0]!);
     if (targetPrivacyOptedOut || memberProfileTargetPrivacyOptedOut) {
       const unavailableText = memberProfileTargetPrivacyOptedOut
         ? MSG_MEMBER_PROFILE_UNAVAILABLE
@@ -4842,7 +4856,10 @@ export class BotApplication {
     const allowMemeForReply = options.allowNormalChatMeme === true && allowsEntertainmentMeme(normalizedUserInput) && replyMode === "text" && !targetedMemberProfileRequested && !targetedGroupEvidenceRequested && !images.length;
     const memeTags = allowMemeForReply
       ? await this.memeLibraryService?.getReplyTags?.() ?? [] : [];
-    const scenarioInstruction = [options.scenarioInstruction, replyLengthInstruction, visualIdentityInstruction,
+    const workProfileInstruction = targetedMemberProfileRequested && workProfile
+      ? "只用本轮提供的该成员已保存资料回答。区分月薪和年薪。问年薪但只记录了月薪时，说明年薪未记录，并可准确转述记录的月薪。不得把月薪乘以十二作为年薪，也不要用其他成员或群聊线索补全。"
+      : undefined;
+    const scenarioInstruction = [options.scenarioInstruction, replyLengthInstruction, visualIdentityInstruction, workProfileInstruction,
       !targetedMemberProfileRequested ? replyPolicy.instruction(replyPlan, conversationState, {
         formatBudget: replyFormatBudget,
         explicitReplyLength: Boolean(explicitReplyLengthPlan),
@@ -7513,6 +7530,7 @@ function collectEvaluationTargetUserIds(targets: AiInteractionTarget[], botQq: s
 function resolveSavedAliasEvaluationTarget(
   groupConfig: GroupBotConfig,
   text: string,
+  exact = false,
 ): SavedAliasEvaluationResolution {
   const normalizedText = normalizeSavedAliasMatchText(text);
   if (!normalizedText) return { status: "none" };
@@ -7531,6 +7549,7 @@ function resolveSavedAliasEvaluationTarget(
       const alias = normalizeSavedAliasMatchText(rawAlias);
       const aliasLength = Array.from(alias).length;
       if (aliasLength < 2 || /^\d+$/.test(alias)) continue;
+      if (exact && alias !== normalizedText) continue;
 
       let start = normalizedText.indexOf(alias);
       while (start >= 0) {
@@ -7590,6 +7609,7 @@ function isLocalTranscriptTargetRequest(text: string): boolean {
  * third-party profile lookup.
  */
 function isMemberProfileQueryRequest(text: string): boolean {
+  if (parseMemberWorkProfileQuestion(text)) return true;
   const normalized = text.normalize("NFKC").replace(/\s+/g, "").trim();
   if (!normalized) return false;
   if (/(?:不知道|不清楚|不了解|不关心|不重要|告诉你|听说)/u.test(normalized) &&

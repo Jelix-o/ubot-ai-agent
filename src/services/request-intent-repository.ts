@@ -129,7 +129,7 @@ export class RequestIntentRepository {
       }), sourceRowId);
   }
 
-  latestMemberEvaluation(message: IngressMessageRow): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+  latestAddressedMessage(message: IngressMessageRow): IngressMessageRow | undefined {
     const row = this.shared.db.prepare(`SELECT m.* FROM messages m
       LEFT JOIN request_intent_routes q ON q.source_row_id=m.id
       WHERE m.group_id=? AND m.user_id=? AND m.id<? AND m.created_at BETWEEN ? AND ?
@@ -138,8 +138,13 @@ export class RequestIntentRepository {
         ))
       ORDER BY m.id DESC LIMIT 1`).get(message.group_id, message.user_id, message.id,
       message.created_at - PENDING_REQUEST_TTL_MS, message.created_at) as unknown as IngressMessageRow | undefined;
+    if (row && !this.shared.isRetracted(row.group_id, row.msg_id)) return row;
+  }
+
+  latestMemberEvaluation(message: IngressMessageRow): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+    const row = this.latestAddressedMessage(message);
     const result = row && this.get(row.id)?.result;
-    if (row && result?.action === "member_evaluation" && result.modelId === "host" && !this.shared.isRetracted(row.group_id, row.msg_id)) {
+    if (row && result?.action === "member_evaluation" && result.modelId === "host") {
       return { row, result };
     }
   }

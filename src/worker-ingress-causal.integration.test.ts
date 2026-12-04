@@ -2321,6 +2321,45 @@ test("unified replay: member clarifications accept scoped replies and member-onl
   assert.equal(u.inputs.length, 0);
 });
 
+test("unified replay: employer and pay questions use the corrected member's approved profile", async t => {
+  const profiles = [
+    { id: "profile-a", subjectUserId: "20002", content: "在甲样例公司任职，月薪 9000 元。" },
+    { id: "profile-b", subjectUserId: "20003", content: "在乙样例公司任职，月薪 8000 元。" },
+  ].map(profile => ({ ...profile, groupId: GROUP_ID, title: "成员资料", type: "member_profile", source: "admin",
+    enabled: true, confidence: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" }));
+  const memory = {
+    async list() { return profiles; },
+    async listRelevantEnabled() { return []; },
+  } as unknown as TestBotOptions["groupMemoryStore"];
+  const f = conversationReplay(t, { manualIdentities: [
+    { userIds: ["20002"], names: ["成员甲"] },
+    { userIds: ["20003"], names: ["成员乙"] },
+  ] }, false, memory);
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  const first = f.add("成员乙就职于哪家公司，年薪多少");
+  await u.run(first);
+  assert.deepEqual(f.identity().groupMemories?.map(item => item.id), ["profile-b"]);
+  f.ack();
+
+  const corrected = f.add("不是成员乙，是成员甲 qq 20002");
+  await u.run(corrected);
+  const repo = new RequestIntentRepository(f.db);
+  assert.deepEqual(repo.get(corrected.input.sourceRowId)?.result?.sourceRowIds, [first.input.sourceRowId, corrected.input.sourceRowId]);
+  assert.deepEqual(f.identity().groupMemories?.map(item => item.id), ["profile-a"]);
+  assert.equal(f.ai.calls[1]?.userInput, "成员甲就职于哪家公司，年薪多少");
+  assert.match(f.ai.calls[1]?.scenarioInstruction ?? "", /年薪未记录/);
+  assert.deepEqual(f.ai.calls[1]?.history, []);
+  assert.equal(f.identity().ambientGroupContext, undefined);
+  assert.equal(f.identity().realtimeLookup, undefined);
+  assert.equal(u.inputs.length, 0);
+
+  const later = f.add("成员乙月薪多少");
+  await u.run(later);
+  await u.run(f.add("不是成员乙，是成员甲 qq 20003"));
+  assert.equal(f.ai.calls.length, 3);
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /唯一.*要查询的群友/);
+});
+
 const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.prepare("SELECT id, text, status, reply_to FROM outbox ORDER BY id").all() as Array<{ id: number; text: string; status: string; reply_to: string }>;
 
 test("member evaluation resumes from a rapid bare mention and remembers the verified member after restart", async t => {
