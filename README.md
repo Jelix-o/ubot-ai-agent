@@ -74,11 +74,13 @@ npm run dev
 
 主密钥在本地受控配置或秘密管理器保存，不放入命令行、日志、Issue 或 Actions。`ADMIN_SESSION_SECRET`、`ADMIN_TOTP_ENCRYPTION_KEY`、共享群密码和旧 QQ 管理员列表已退休。
 
-### X 原创帖订阅
+### X 帖子订阅和查询
 
 在 [TwitterAPIs](https://www.twitterapis.com/twitter-monitoring) 使用免费名额绑定一个公开 X 账号，将签名 Webhook 指向后台 HTTPS 地址的 `/api/integrations/x-posts`。把该账号和创建 Webhook 时返回的签名密钥分别存入服务器持久化环境配置的 `UBOT_X_POST_ACCOUNT` 和 `UBOT_TWITTERAPIS_WEBHOOK_SECRET`，然后重启后台。创建监控时只绑定使用的 Webhook，避免把同一账号的帖子推给其他回调。
 
-先触发服务商的测试回调，再到「群配置 → 能力 → X 原创帖订阅」为试验群开启订阅。机器人将原创帖译成简体中文，再把译文和原帖链接发到已订阅且未静音的群。翻译重试后仍不可用时，发送中文提示和原帖链接。回调测试时间可在刷新后台页面后查看。
+先触发服务商的测试回调，再到「群配置 → 能力 → X 帖子订阅」为试验群开启订阅。默认推送原创帖。启用「同时推送引用和回复」后，检查服务商当前监听的 `include_replies` 为 `true`。机器人会发送简体中文译文、帖子链接，以及可识别的引用或回复上文。翻译重试后仍不可用时，发送中文提示和帖子链接。
+
+在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`，也可以输入 `Tibo最新推文` 查询该账号的原创帖。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
 
 <a id="commands"></a>
 ## 群聊指令
@@ -454,13 +456,18 @@ Gemini 已退役，不接收新密钥；旧凭据必须在发行方吊销并撤�
 ## 本版更新
 
 <!-- release-notes:start -->
+### v4.5.19
+
+- X 订阅可同时推送引用和回复，附简体中文译文与相关帖子链接。
+- 群成员可 @ 机器人查询公开 X 账号的最新原创帖。
+
+<!-- release-notes:end -->
+
 ### v4.5.18
 
 - 群友评价可接续补充的成员提及与同一提问者的代词追问。
 - 群友评价按北京时间分日抽取近七天的有效发言，最多 30 条。样本不足时直接说明。
 - 更新 WebSocket 依赖，修复高危拒绝服务漏洞。
-
-<!-- release-notes:end -->
 
 ### v4.5.17
 

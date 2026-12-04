@@ -46,36 +46,53 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-export interface XOriginalPost {
+export type XPostType = "original" | "quote" | "reply";
+
+export interface XPost {
   author: string;
   id: string;
   text: string;
+  type: XPostType;
+  relatedId?: string;
 }
 
-export function readTwitterApisOriginalPost(event: Record<string, unknown>, account: string): XOriginalPost | undefined {
+function readPostId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) ? value : undefined;
+}
+
+export function readTwitterApisPost(event: Record<string, unknown>, account: string): XPost | undefined {
   if (event.event !== "tweet.created" || normalizeXHandle(event.handle) !== account) return undefined;
-  const tweet = asRecord(event.tweet);
+  return readTwitterApisTweet(event.tweet, account);
+}
+
+export function readTwitterApisTweet(value: unknown, account: string): XPost | undefined {
+  const tweet = asRecord(value);
+  const id = readPostId(tweet?.id);
   if (!tweet || normalizeXHandle(asRecord(tweet.author)?.username) !== account ||
-    typeof tweet.id !== "string" || !/^[1-9]\d{0,19}$/.test(tweet.id) ||
-    !POST_TYPE_FLAGS.every(flag => tweet[flag] === false)) {
+    !id || !POST_TYPE_FLAGS.every(flag => typeof tweet[flag] === "boolean") ||
+    tweet.is_retweet || tweet.retweeted_tweet) {
     return undefined;
   }
-  if (tweet.in_reply_to_status_id || tweet.quoted_tweet || tweet.retweeted_tweet) return undefined;
+  const isReply = tweet.is_reply || Boolean(tweet.in_reply_to_status_id);
+  const isQuote = tweet.is_quote || Boolean(tweet.quoted_tweet);
   return {
     author: account,
-    id: tweet.id,
+    id,
     text: typeof tweet.text === "string" ? tweet.text.trim().slice(0, 2000) : "",
+    type: isReply ? "reply" : isQuote ? "quote" : "original",
+    relatedId: isReply ? readPostId(tweet.in_reply_to_status_id) : readPostId(asRecord(tweet.quoted_tweet)?.id),
   };
 }
 
-export function groupReceivesXPosts(group: GroupBotConfig, author: string): boolean {
-  return group.enabled !== false && group.botMuted !== true && group.xPostSubscription === author;
+export function groupReceivesXPosts(group: GroupBotConfig, author: string, type: XPostType = "original"): boolean {
+  return group.enabled !== false && group.botMuted !== true && group.xPostSubscription === author &&
+    (type === "original" || group.xPostIncludeRepliesAndQuotes === true);
 }
 
 export function enqueueXPost(
   db: SharedDb,
   groups: GroupBotConfig[],
-  post: XOriginalPost,
+  post: XPost,
   now = Date.now(),
 ): { queued: number; duplicate?: true } {
   return db.withImmediateTransaction(() => {
@@ -84,11 +101,11 @@ export function enqueueXPost(
       "INSERT INTO x_post_events (tweet_id, received_at) VALUES (?, ?) ON CONFLICT(tweet_id) DO NOTHING",
     ).run(post.id, now);
     if (!accepted.changes) return { queued: 0, duplicate: true };
-    const groupIds = [...new Set(groups.filter(group => groupReceivesXPosts(group, post.author)).map(group => group.groupId))];
+    const groupIds = [...new Set(groups.filter(group => groupReceivesXPosts(group, post.author, post.type)).map(group => group.groupId))];
     if (groupIds.length > 0) {
       db.db.prepare(
-        "INSERT INTO x_post_translations (tweet_id, author, body, groups_json, next_attempt_at) VALUES (?, ?, ?, ?, ?)",
-      ).run(post.id, post.author, post.text, JSON.stringify(groupIds), now);
+        "INSERT INTO x_post_translations (tweet_id, author, body, groups_json, next_attempt_at, post_type, related_tweet_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).run(post.id, post.author, post.text, JSON.stringify(groupIds), now, post.type, post.relatedId ?? null);
     }
     return { queued: groupIds.length };
   });
@@ -100,6 +117,8 @@ interface TranslationJob {
   body: string;
   groups_json: string;
   attempts: number;
+  post_type: XPostType;
+  related_tweet_id: string | null;
 }
 
 export async function processQueuedXPost(
@@ -110,7 +129,7 @@ export async function processQueuedXPost(
 ): Promise<boolean> {
   const job = db.withImmediateTransaction(() => {
     const next = db.db.prepare(
-      "SELECT tweet_id, author, body, groups_json, attempts FROM x_post_translations WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 1",
+      "SELECT tweet_id, author, body, groups_json, attempts, post_type, related_tweet_id FROM x_post_translations WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 1",
     ).get(now) as unknown as TranslationJob | undefined;
     if (!next) return undefined;
     next.attempts += 1;
@@ -125,14 +144,12 @@ export async function processQueuedXPost(
   let translation = "";
   if (hasBody && job.attempts <= MAX_TRANSLATION_ATTEMPTS) {
     const groups = await getGroups();
-    if (!groups.some(group => subscribed.has(group.groupId) && groupReceivesXPosts(group, job.author))) {
+    if (!groups.some(group => subscribed.has(group.groupId) && groupReceivesXPosts(group, job.author, job.post_type))) {
       db.db.prepare("DELETE FROM x_post_translations WHERE tweet_id = ? AND attempts = ?").run(job.tweet_id, job.attempts);
       return true;
     }
     try {
-      const result = await translate(job.body, AbortSignal.timeout(TRANSLATION_TIMEOUT_MS));
-      translation = result.trim().slice(0, 4000);
-      if (!/\p{Script=Han}/u.test(translation)) translation = "";
+      translation = await translateXPost(job.body, translate);
     } catch {
       // The next claimed attempt retries this durable job.
     }
@@ -140,26 +157,39 @@ export async function processQueuedXPost(
   }
 
   const groups = await getGroups();
+  const label: Record<XPostType, string> = { original: "原创帖", quote: "引用帖", reply: "回复" };
+  const relatedId = readPostId(job.related_tweet_id);
   const text = [
-    "@" + job.author + " 发布了 X 原创帖",
-    translation ? escapePostText(translation) : hasBody ? "中文翻译暂不可用，请查看原帖。" : "",
+    "@" + job.author + " 发布了 X " + label[job.post_type],
+    formatXPostTranslation(translation, hasBody),
     "https://x.com/" + job.author + "/status/" + job.tweet_id,
+    relatedId && relatedId !== job.tweet_id ? "上文 https://x.com/i/web/status/" + relatedId : "",
   ].filter(Boolean).join("\n");
   db.withImmediateTransaction(() => {
     // Fence a worker that resumes after another process has reclaimed the job.
     const removed = db.db.prepare("DELETE FROM x_post_translations WHERE tweet_id = ? AND attempts = ?")
       .run(job.tweet_id, job.attempts);
     if (!removed.changes) return;
-    const bindAuthor = db.db.prepare("INSERT INTO x_post_outbox (outbox_id, author) VALUES (?, ?)");
+    const bindPost = db.db.prepare("INSERT INTO x_post_outbox (outbox_id, author, post_type) VALUES (?, ?, ?)");
     for (const group of groups) {
-      if (subscribed.has(group.groupId) && groupReceivesXPosts(group, job.author)) {
-        bindAuthor.run(db.enqueueOutbox(group.groupId, null, text, X_POST_OUTBOX_KIND), job.author);
+      if (subscribed.has(group.groupId) && groupReceivesXPosts(group, job.author, job.post_type)) {
+        bindPost.run(db.enqueueOutbox(group.groupId, null, text, X_POST_OUTBOX_KIND), job.author, job.post_type);
       }
     }
   });
   return true;
 }
 
-function escapePostText(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/\[/g, "&#91;").replace(/\]/g, "&#93;");
+export async function translateXPost(
+  text: string,
+  translate: (text: string, signal: AbortSignal) => Promise<string>,
+): Promise<string> {
+  if (!text) return "";
+  const result = (await translate(text, AbortSignal.timeout(TRANSLATION_TIMEOUT_MS))).trim().slice(0, 4000);
+  return /\p{Script=Han}/u.test(result) ? result : "";
+}
+
+export function formatXPostTranslation(translation: string, hasBody: boolean): string {
+  if (!translation) return hasBody ? "中文翻译暂不可用，请查看原帖。" : "";
+  return translation.replace(/&/g, "&amp;").replace(/\[/g, "&#91;").replace(/\]/g, "&#93;");
 }

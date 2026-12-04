@@ -1504,6 +1504,21 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       "attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL);",
     ),
   },
+  {
+    version: 36,
+    name: "track-cloud-x-post-types",
+    apply: db => {
+      for (const table of ["x_post_translations", "x_post_outbox"]) {
+        const columns = db.prepare(`PRAGMA table_info(${table})`).all();
+        if (!columns.some(column => column.name === "post_type")) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN post_type TEXT NOT NULL DEFAULT 'original' CHECK (post_type IN ('original', 'quote', 'reply'))`);
+        }
+        if (table === "x_post_translations" && !columns.some(column => column.name === "related_tweet_id")) {
+          db.exec("ALTER TABLE x_post_translations ADD COLUMN related_tweet_id TEXT");
+        }
+      }
+    },
+  },
 ];
 
 const MAX_OUTBOX_DELIVERY_ATTEMPTS = 3;

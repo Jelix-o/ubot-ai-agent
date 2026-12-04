@@ -70,6 +70,7 @@ function configValues(): Record<string, unknown> {
   return {
     ...Object.fromEntries(editableFields.filter(key => app.role === "super_admin" || !["replyModelMode", "replyModelSource"].includes(key)).map((key) => [key, key === "triggerKeywords" ? (form.triggerKeywords || []).filter((item) => item.keyword.trim()).map((item) => ({ ...item, keyword: item.keyword.trim() })) : form[key]])),
     xPostSubscription: form.xPostSubscription ?? null,
+    xPostIncludeRepliesAndQuotes: form.xPostIncludeRepliesAndQuotes === true,
   };
 }
 const dirty = computed(() => Boolean(revision.value) && JSON.stringify(configValues()) !== JSON.stringify(originalConfig.value));
@@ -131,6 +132,7 @@ function defaultGroupConfig(): GroupConfig {
     holidayCountdownWeekdays: [],
     botMuted: false,
     xPostSubscription: null,
+    xPostIncludeRepliesAndQuotes: false,
     interactionAssistanceEnabled: false, groupExperienceEnabled: false, personalRemindersEnabled: false, audioReplyEnabled: false, singingEnabled: false,
     ambientReplyEnabled: false, ambientReplyCooldownSeconds: 600,
     pokeReplyEnabled: false, pokeReplyProbabilityPercent: 25, pokeReplyUserCooldownSeconds: 60, pokeReplyGroupCooldownSeconds: 30,
@@ -556,10 +558,14 @@ watch(() => app.groupId, () => {
           <p class="muted">日报、节日倒计时和管理员定时提醒在「排程」中配置。</p>
         </section>
         <section class="panel group-config-card">
-          <div class="section-intro"><h2>X 原创帖订阅</h2></div>
+          <div class="section-intro"><h2>X 帖子订阅</h2></div>
           <label v-if="xPostStatus?.account" class="switch-line">
             <span><strong>推送 @{{ xPostStatus.account }} 到当前群</strong><small>群停用或静音时暂停推送。</small></span>
             <input v-model="xPostSubscriptionEnabled" :disabled="readonly" type="checkbox" />
+          </label>
+          <label v-if="xPostSubscriptionEnabled" class="switch-line">
+            <span><strong>同时推送引用和回复</strong><small>默认只推送原创帖。</small></span>
+            <input v-model="form.xPostIncludeRepliesAndQuotes" :disabled="readonly" type="checkbox" />
           </label>
           <p v-if="xPostStatus?.account" class="muted">
             {{ xPostStatus.lastTestAt ? "本次启动收到测试回调 " + formatDateTime(new Date(xPostStatus.lastTestAt).toISOString()) : "本次启动等待服务商测试回调。" }}

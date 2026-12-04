@@ -419,17 +419,28 @@ test("Ingress applies current mute policy to queued deliveries, batches, and gen
 
   const subscribed = { ...groupConfig, groupId: "speaking-group", botMuted: false, xPostSubscription: "example" };
   state.saveGroup(subscribed);
-  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "100", text: "release" }), { queued: 1 });
+  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "100", text: "release", type: "original" }), { queued: 1 });
   await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   await emitter.runEmitterSafely();
   assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
-  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "101", text: "release" }), { queued: 1 });
+  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "101", text: "release", type: "original" }), { queued: 1 });
   await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   state.saveGroup({ ...subscribed, xPostSubscription: undefined });
   await emitter.runEmitterSafely();
   assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
   assert.deepEqual(queueDb.db.prepare("SELECT status FROM outbox WHERE kind = 'x_original_post' ORDER BY id").all()
     .map(row => row.status), ["sent", "cancelled"]);
+
+  const expanded = { ...subscribed, xPostIncludeRepliesAndQuotes: true };
+  state.saveGroup(expanded);
+  assert.deepEqual(enqueueXPost(queueDb, [expanded], {
+    author: "example", id: "102", text: "answer", type: "reply", relatedId: "99",
+  }), { queued: 1 });
+  await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "回复");
+  state.saveGroup(subscribed);
+  await emitter.runEmitterSafely();
+  assert.deepEqual(queueDb.db.prepare("SELECT status FROM outbox WHERE kind = 'x_original_post' ORDER BY id").all()
+    .map(row => row.status), ["sent", "cancelled", "cancelled"]);
 });
 
 test("Ingress startup failure cleans up transport, timers, read API, and its database", async (t) => {

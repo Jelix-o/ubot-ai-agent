@@ -738,8 +738,10 @@ export class IngressApp {
       } else if (group.botMuted === true && row.delivery_purpose !== "scheduled" && row.delivery_purpose !== "mute_ack") {
         reason = "group_muted";
       } else if (row.kind === X_POST_OUTBOX_KIND) {
-        const delivery = this.sharedDb.db.prepare("SELECT author FROM x_post_outbox WHERE outbox_id = ?").get(row.id);
-        if (typeof delivery?.author !== "string" || !groupReceivesXPosts(group, delivery.author)) {
+        const delivery = this.sharedDb.db.prepare("SELECT author, post_type FROM x_post_outbox WHERE outbox_id = ?").get(row.id);
+        const type = delivery?.post_type;
+        if (typeof delivery?.author !== "string" || (type !== "original" && type !== "quote" && type !== "reply") ||
+            !groupReceivesXPosts(group, delivery.author, type)) {
           reason = "x_post_subscription_disabled";
         }
       }

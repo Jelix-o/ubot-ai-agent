@@ -45,6 +45,7 @@ export interface GroupConfig {
   holidayCountdownWeekdays?: number[];
   botMuted?: boolean;
   xPostSubscription?: string | null;
+  xPostIncludeRepliesAndQuotes?: boolean;
   scheduledRemindersEnabled?: boolean;
   blacklistedUserIds?: string[];
   opsAlertsEnabled?: boolean;

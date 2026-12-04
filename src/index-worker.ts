@@ -14,6 +14,8 @@ import type { NaturalImageIntentDetails } from "./services/natural-image-request
 import { GroupInteractionService } from "./services/group-interaction-service.js";
 import { ModelTelemetryStore, setModelTelemetryStore, withModelOperation } from "./services/model-telemetry.js";
 import { BtSearchService } from "./services/bt-search-service.js";
+import { XPostLookupService } from "./services/x-post-lookup.js";
+import { X_POST_TRANSLATION_INSTRUCTION } from "./services/x-post-relay.js";
 import { loadConfig } from "./config.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -257,6 +259,10 @@ export class WorkerApp {
         if (await this.isBlacklistedMessage(message)) {
           return `${message.group_id}:blacklisted`;
         }
+        if (message.has_at_bot && restoreCanonicalMessageSegments(message.canonical_segments_json) &&
+            this.options.botApp.getXPostLookupAccount?.(this.buildEvent(message))) {
+          return `${message.group_id}:x-post-lookup:${message.user_id}`;
+        }
         if (await this.options.botApp.isChatRankingMessage?.(this.buildEvent(message))) return `${message.group_id}:ranking:${message.user_id}`;
         if (await this.options.botApp.isChatSummaryMessage?.(this.buildEvent(message))) return `${message.group_id}:summary:${message.user_id}`;
         if (await this.options.botApp.isInteractionAssistanceMessage?.(this.buildEvent(message)))return `${message.group_id}:assistance:${message.user_id}`;
@@ -441,6 +447,13 @@ export class WorkerApp {
       await this.runWithRequestContext(message.id, () => this.options.botApp.handleGroupMessage(this.buildEvent(message), undefined, undefined, { naturalImageRoutingDecided: true }));
       this.requestFeedback.finish(message.id);
       await done(); return;
+    }
+    if (currentKey === `${message.group_id}:x-post-lookup:${message.user_id}`) {
+      const event = this.buildEvent(message);
+      const account = this.options.botApp.getXPostLookupAccount(event);
+      if (account) await this.runWithRequestContext(message.id, () => this.options.botApp.handleXPostLookup(event, account));
+      await done();
+      return;
     }
     if (await this.options.botApp.isChatSummaryMessage?.(this.buildEvent(message))) {
       this.requestFeedback.track(message.id, "task"); this.requestFeedback.start(message.id);
@@ -1939,6 +1952,14 @@ async function buildBotApp(
   if (v3State) botApp.setSelfMemoryService(new SelfMemoryService(v3State));
   if (v3State) botApp.setPersonalReminderService(new PersonalReminderService(v3State));
   if (v3State) botApp.setAudioGenerationService(new AudioGenerationService(v3State, path.join(dataDir,"audio-assets")));
+  const xPostLookupGroups = new Set((process.env.UBOT_X_POST_LOOKUP_GROUP_IDS ?? "").split(",")
+    .map(group => group.trim()).filter(group => /^\d+$/.test(group)));
+  if (v3State && xPostLookupGroups.size) {
+    const apiKey = process.env.UBOT_TWITTERAPIS_API_KEY?.trim();
+    botApp.setXPostLookup(xPostLookupGroups, apiKey ? new XPostLookupService(apiKey,
+      (text, signal) => runtimeReplyAiService.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
+    ) : undefined);
+  }
   const chatRanking = new ChatRankingService(new DailyReportStore(config.dailyReportStorePath, v3State), path.join(dataDir, "group-statistics"), v3State);
   await chatRanking.cleanup();
   botApp.setChatRankingService(chatRanking);

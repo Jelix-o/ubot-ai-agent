@@ -1,5 +1,6 @@
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
+import { parseXPostLookup, type XPostLookupService } from "./services/x-post-lookup.js";
 import { naturalMemeSelector } from "./services/meme-request-intent.js";
 import { requestExecutionText, requestMediaSourceRowIds, type RequestUnderstanding } from "./services/request-understanding.js";
 import type { NaturalImageIntentDetails } from "./services/natural-image-request.js";
@@ -554,6 +555,26 @@ interface OpsAlertRuntimeState {
 import type { ScheduledModelCallService } from "./services/scheduled-model-call-service.js";
 
 export class BotApplication {
+  private xPostLookup?: { groups: ReadonlySet<string>; service?: Pick<XPostLookupService, "lookup"> };
+
+  setXPostLookup(groups: ReadonlySet<string>, service?: Pick<XPostLookupService, "lookup">): void {
+    this.xPostLookup = { groups, service };
+  }
+
+  getXPostLookupAccount(event: NapcatGroupMessageEvent): string | undefined {
+    if (!this.xPostLookup?.groups.has(String(event.group_id))) return undefined;
+    return parseXPostLookup(event.message, this.botQq);
+  }
+
+  async handleXPostLookup(event: NapcatGroupMessageEvent, account: string): Promise<void> {
+    const groupId = String(event.group_id);
+    if (String(event.user_id) === this.botQq || !(await this.requestUnderstandingPolicy(event)).allowed) return;
+    const text = await this.xPostLookup?.service?.lookup(account) ?? "X 查帖暂未配置，请联系管理员。";
+    if ((await this.requestUnderstandingPolicy(event)).allowed) {
+      await this.sendText(groupId, text, String(event.message_id));
+    }
+  }
+
   private chatRankingService?: Pick<ChatRankingService, "send" | "cleanup" | "isRolloutEnabled">;
   setChatRankingService(service: Pick<ChatRankingService, "send" | "cleanup" | "isRolloutEnabled">): void { this.chatRankingService = service; }
   private scheduledModelCallService?: Pick<ScheduledModelCallService, "tick">;

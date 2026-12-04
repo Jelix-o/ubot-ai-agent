@@ -63,7 +63,7 @@ import type { ModelHealthHistoryStore, ModelHealthHistoryEntry } from "./service
 import { getServerStatusSnapshot, probeSystemModel, probeImageIntentModel } from "./services/model-probe-service.js";
 import { buildGroupMemberProfiles, buildSubjectLabel } from "./services/member-profile-service.js";
 import { isScheduleDateRuleMatched } from "./utils/schedule-date-rule.js";
-import { enqueueXPost, normalizeXHandle, readTwitterApisOriginalPost, verifyTwitterApisSignature } from "./services/x-post-relay.js";
+import { enqueueXPost, normalizeXHandle, readTwitterApisPost, verifyTwitterApisSignature } from "./services/x-post-relay.js";
 import type { AdminSession, AdminTaskStatus, AdminTaskType, AiHealthStatus, CharacterProfile, GroupBotConfig, GroupMemberProfile, GroupMemory, GroupMemoryEvidence, GroupMemoryEvidencePreview, GroupMemoryType, NapcatGroupInfo, NapcatGroupMember, ScheduleDateRule, SystemCommandConfig, SystemModelPurpose, SystemSettings } from "./types.js";
 
 interface AdminHttpServerOptions {
@@ -578,7 +578,7 @@ export class AdminHttpServer {
       this.sendJson(res, { ok: true });
       return;
     }
-    const post = readTwitterApisOriginalPost(event, xPostWebhook.account);
+    const post = readTwitterApisPost(event, xPostWebhook.account);
     if (!post) {
       this.sendJson(res, { ok: true, skipped: true });
       return;
@@ -4422,6 +4422,7 @@ function sanitizeGroupAdminConfigPatch(body: Record<string, unknown>, currentPri
     "holidayCountdownWeekdays",
     "botMuted",
     "xPostSubscription",
+    "xPostIncludeRepliesAndQuotes",
     "scheduledRemindersEnabled",
     "blacklistedUserIds",
     "opsAlertsEnabled",

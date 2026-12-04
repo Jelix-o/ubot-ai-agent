@@ -413,7 +413,7 @@ async function startFixture(
   return { baseUrl, db, settings, memories, operations, tasks, htmlPreviewService, imagePreviewService, memeLibraryService, repository, audioGenerationService };
 }
 
-test("TwitterAPIs Webhook verifies the raw body, classifies original posts and deduplicates across groups", async t => {
+test("TwitterAPIs Webhook verifies signatures, filters post types by group and deduplicates deliveries", async t => {
   const account = "example";
   const secret = randomBytes(32).toString("hex");
   const { baseUrl, db, repository } = await startFixture(t, { xPostWebhook: { account, secret } });
@@ -459,8 +459,14 @@ test("TwitterAPIs Webhook verifies the raw body, classifies original posts and d
     is_reply: false, is_quote: false, is_retweet: false,
   };
   const event = { event: "tweet.created", handle: account, tweet };
+  for (const candidate of [
+    { ...tweet, id: "1899999999999999992", is_reply: true },
+    { ...tweet, id: "1899999999999999993", is_quote: true },
+  ]) {
+    assert.deepEqual(await (await submit({ ...event, tweet: candidate })).json(), { ok: true, queued: 0 });
+  }
   for (const changed of [
-    { is_reply: true }, { is_quote: true }, { is_retweet: true }, { is_quote: undefined },
+    { is_retweet: true }, { is_quote: undefined },
     { author: { username: "elsewhere" } },
   ]) {
     assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, ...changed } })).json(), { ok: true, skipped: true });
@@ -482,6 +488,21 @@ test("TwitterAPIs Webhook verifies the raw body, classifies original posts and d
   assert.equal(rows.filter(row => String(row.text).includes("中文译文 &#91;CQ:at,qq=all&#93;")).length, 2);
   assert.ok(rows.some(row => String(row.text).includes("中文翻译暂不可用") && !String(row.text).includes("untranslated")));
   assert.ok(rows.some(row => String(row.text).endsWith("https://x.com/example/status/" + tweet.id)));
+
+  assert.equal((await configure("67890", { xPostIncludeRepliesAndQuotes: true })).status, 200);
+  assert.equal((await configure("100200", { xPostSubscription: account })).status, 200);
+  for (const candidate of [
+    { ...tweet, id: "1899999999999999996", is_reply: true, in_reply_to_status_id: "96" },
+    { ...tweet, id: "1899999999999999997", is_quote: true, quoted_tweet: { id: "97" } },
+  ]) {
+    assert.deepEqual(await (await submit({ ...event, tweet: candidate })).json(), { ok: true, queued: 1 });
+    assert.deepEqual(await (await submit({ ...event, tweet: candidate })).json(), { ok: true, queued: 0, duplicate: true });
+    await processQueuedXPost(db, async () => repository.getGroups().groups, translate);
+  }
+  const expanded = db.db.prepare("SELECT o.group_id, o.text, x.post_type FROM outbox o JOIN x_post_outbox x ON o.id = x.outbox_id WHERE x.post_type != 'original' ORDER BY o.id").all();
+  assert.deepEqual(expanded.map(row => [row.group_id, row.post_type]), [["67890", "reply"], ["67890", "quote"]]);
+  assert.match(String(expanded[0]?.text), /X 回复[\s\S]*上文 https:\/\/x\.com\/i\/web\/status\/96$/);
+  assert.match(String(expanded[1]?.text), /X 引用帖[\s\S]*上文 https:\/\/x\.com\/i\/web\/status\/97$/);
 });
 
 function createStartupOnlyServer(port: number, ensureInitialized: () => Promise<void>): AdminHttpServer {

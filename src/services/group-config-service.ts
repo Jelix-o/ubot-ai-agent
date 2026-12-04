@@ -44,6 +44,7 @@ export type GroupConfigUpdateInput = Partial<Pick<
   | "holidayCountdownWeekdays"
   | "botMuted"
   | "xPostSubscription"
+  | "xPostIncludeRepliesAndQuotes"
   | "scheduledRemindersEnabled"
   | "blacklistedUserIds"
   | "opsAlertsEnabled"
@@ -636,6 +637,7 @@ function normalizeGroupConfig(group: GroupBotConfig): GroupBotConfig {
     holidayCountdownWeekdays: normalizeWeekdays(group.holidayCountdownWeekdays),
     botMuted: group.botMuted === true,
     xPostSubscription: normalizeXHandle(group.xPostSubscription),
+    xPostIncludeRepliesAndQuotes: group.xPostIncludeRepliesAndQuotes === true,
     scheduledRemindersEnabled: group.scheduledRemindersEnabled === true,
     blacklistedUserIds: normalizeUserIds(group.blacklistedUserIds),
     opsAlertsEnabled: group.opsAlertsEnabled === true,
@@ -751,6 +753,9 @@ export function normalizeGroupConfigPatch(current: GroupBotConfig, input: GroupC
     const author = normalizeXHandle(input.xPostSubscription);
     if (input.xPostSubscription !== null && !author) throw new GroupConfigValidationError("invalid_x_post_subscription");
     next.xPostSubscription = author;
+  }
+  if ("xPostIncludeRepliesAndQuotes" in input) {
+    next.xPostIncludeRepliesAndQuotes = normalizeBoolean(input.xPostIncludeRepliesAndQuotes, "invalid_group_config");
   }
   if ("scheduledRemindersEnabled" in input) {
     next.scheduledRemindersEnabled = normalizeBoolean(input.scheduledRemindersEnabled, "invalid_group_config");
