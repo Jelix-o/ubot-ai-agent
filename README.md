@@ -80,6 +80,8 @@ npm run dev
 
 先触发服务商的测试回调，再到「群配置 → 能力 → X 帖子订阅」为试验群开启订阅。默认推送原创帖。启用「同时推送引用和回复」后，检查服务商当前监听的 `include_replies` 为 `true`。机器人会发送简体中文译文、帖子链接，以及可识别的引用或回复上文。翻译重试后仍不可用时，发送中文提示和帖子链接。
 
+在后台持久化环境中设置 `UBOT_X_POST_FXTWITTER_BACKUP=true` 可启用免费的 [FxTwitter 公共时间线](https://api.fxtwitter.com/2/openapi.json) 兜底。每五分钟检查 `UBOT_X_POST_ACCOUNT` 从首次启用后发布的原创、引用和回复，与 Webhook 共用去重记录。Tibo 时间线部分不可用时，也从 [Codex Reset News](https://www.codexreset-news.com/developers?lang=en) 的公开存档查找待核对的帖子。推送取决于公开来源的可用性及覆盖范围。
+
 在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`，也可以输入 `Tibo最新推文` 查询该账号的原创帖。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
 
 <a id="commands"></a>
@@ -456,12 +458,16 @@ Gemini 已退役，不接收新密钥；旧凭据必须在发行方吊销并撤�
 ## 本版更新
 
 <!-- release-notes:start -->
+### v4.5.22
+
+- X 帖子订阅支持免费的公开时间线兜底，与 Webhook 共用去重和翻译。
+
+<!-- release-notes:end -->
+
 ### v4.5.21
 
 - 引用或附带图片时，图片点评会交给视觉模型。找不到图片时提示引用或重发。
 - 跟帖回复图片点评时，旧的身份澄清不会触发群友评价。
-
-<!-- release-notes:end -->
 
 ### v4.5.20
 

@@ -6,6 +6,7 @@ import { AdminHttpServer } from "./admin-http-server.js";
 import { IngressReadApiClient } from "./ingress-read-api.js";
 import { GroupConfigService } from "./services/group-config-service.js";
 import { normalizeXHandle, processQueuedXPost, X_POST_TRANSLATION_INSTRUCTION } from "./services/x-post-relay.js";
+import { FxTwitterPostBackup } from "./services/x-post-fxtwitter.js";
 import { GroupConfigSqliteShadowRepository } from "./services/group-config-sqlite-shadow-repository.js";
 import { GroupMemoryStore } from "./services/group-memory-store.js";
 import { KnowledgeBaseStore } from "./services/knowledge-base-store.js";
@@ -105,6 +106,7 @@ export async function main(): Promise<void> {
 
   const xPostAccount = normalizeXHandle(process.env.UBOT_X_POST_ACCOUNT);
   const xPostSecret = process.env.UBOT_TWITTERAPIS_WEBHOOK_SECRET?.trim();
+  const fxBackupAccount = process.env.UBOT_X_POST_FXTWITTER_BACKUP === "true" ? xPostAccount : undefined;
   const server = new AdminHttpServer({
     host: config.adminHttpHost,
     port: config.adminHttpPort,
@@ -138,7 +140,7 @@ export async function main(): Promise<void> {
 
   await server.start();
   let translationWork: Promise<void> | undefined;
-  const translationTimer = v3State && xPostAccount && xPostSecret ? setInterval(() => {
+  const translationTimer = v3State && xPostAccount && (xPostSecret || fxBackupAccount) ? setInterval(() => {
     if (translationWork) return;
     translationWork = processQueuedXPost(
       sharedDb, () => groupConfigService.getAll(),
@@ -147,6 +149,24 @@ export async function main(): Promise<void> {
       logError("Could not process a queued X post.");
     }).finally(() => { translationWork = undefined; });
   }, 1000) : undefined;
+  let fxBackupWork: Promise<void> | undefined;
+  let fxBackupTimer: ReturnType<typeof setInterval> | undefined;
+  if (v3State && fxBackupAccount) {
+    const now = Date.now();
+    const enabledAt = v3State.updateDocument("x-post-fxtwitter", fxBackupAccount, now,
+      value => Number.isSafeInteger(value) && value > 0 ? value : now);
+    const backup = new FxTwitterPostBackup(sharedDb, fxBackupAccount, enabledAt, () => groupConfigService.getAll());
+    const poll = () => {
+      if (fxBackupWork) return;
+      fxBackupWork = backup.poll().then(result => {
+        if (result.reads > 0) logInfo("FxTwitter backup checked for X posts.", result);
+      }).catch(() => {
+        logError("Could not check the FxTwitter backup.");
+      }).finally(() => { fxBackupWork = undefined; });
+    };
+    poll();
+    fxBackupTimer = setInterval(poll, 300_000);
+  }
   logInfo("Admin HTTP server started.", {
     host: config.adminHttpHost,
     port: config.adminHttpPort,
@@ -156,7 +176,8 @@ export async function main(): Promise<void> {
     logInfo("Admin shutting down...");
     server.close();
     clearInterval(translationTimer);
-    await translationWork;
+    clearInterval(fxBackupTimer);
+    await Promise.all([translationWork, fxBackupWork]);
     await audioGenerationService?.stop();
     sharedDb.close();
     process.exit(0);
