@@ -84,7 +84,7 @@ import {
 } from "./services/private-enterprise-ranking.js";
 import { GroupTranscriptService } from "./services/group-transcript-service.js";
 import type { BufferedMessage, LiveChatService } from "./services/live-chat-service.js";
-import { isMemberEvaluationPronoun, memberEvaluationLabel, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isImageCritiqueRequest, isMemberEvaluationPronoun, memberEvaluationLabel, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
 import { buildGroupMemberProfiles } from "./services/member-profile-service.js";
 import {
   isDeicticImagePersonQuestion,
@@ -1602,10 +1602,12 @@ export class BotApplication {
     }
     const now = store.sourceReceivedAt(input.sourceRowId) ?? input.nowMs ?? Date.now();
     const excluded = [...(group.blacklistedUserIds ?? []), ...(group.memoryDisabledUserIds ?? [])];
+    const imageCritique = isImageCritiqueRequest(input.text);
+    const quotedMessageId = imageCritique && input.hasImages ? undefined : input.replyToMessageId;
     // Resolve the explicit quote before the identity shortcut can discard it.
-    let reference = input.replyToMessageId ? store.reference(input.groupId, input.replyToMessageId, input.sourceRowId, excluded) : undefined;
-    if (input.replyToMessageId && !hasReadableReference(reference)) {
-      const recovered = await this.resolveReplyContext(group, input.replyToMessageId);
+    let reference = quotedMessageId ? store.reference(input.groupId, quotedMessageId, input.sourceRowId, excluded) : undefined;
+    if (quotedMessageId && !hasReadableReference(reference)) {
+      const recovered = await this.resolveReplyContext(group, quotedMessageId);
       if (recovered) reference = {
         messageId: recovered.messageId,
         ...(recovered.userId ? { userId: recovered.userId } : {}),
@@ -1643,12 +1645,12 @@ export class BotApplication {
       userId: input.userId,
       text: input.text,
       hasImages: Boolean(input.hasImages),
-      replyToMessageId: input.replyToMessageId,
+      replyToMessageId: quotedMessageId,
       reference,
       candidates,
       messages,
     });
-    const needsSemanticContext = (!understanding || understanding.action === "web_lookup") && !/^(?:你好|嗨|在吗|早|晚安|谢谢|好的)[!！?？。\s]*$/u.test(input.text.trim()) &&
+    const needsSemanticContext = !imageCritique && (!understanding || understanding.action === "web_lookup") && !/^(?:你好|嗨|在吗|早|晚安|谢谢|好的)[!！?？。\s]*$/u.test(input.text.trim()) &&
       !bareOpinionRequest &&
       (!input.replyToMessageId || hasReadableReference(reference)) &&
       (understanding?.action === "web_lookup" || candidates.length > 0 || Boolean(reference) || /(?:上面|刚才|这个|那个|所以|看图|展开|继续)/u.test(input.text));
@@ -1700,7 +1702,7 @@ export class BotApplication {
         anchor: resolution.anchor?.kind !== "none" ? resolution.anchor : { kind: "none", messageIds: evidence.map(item => item.msg_id) },
       };
     }
-    if (input.replyToMessageId && !hasReadableReference(reference)) {
+    if (quotedMessageId && !hasReadableReference(reference)) {
       resolution = {
         ...resolution,
         selectedMessageIds: [],
@@ -1726,12 +1728,13 @@ export class BotApplication {
     const requestedMediaEvidence = requestedMediaRowIds.length
       ? store.sourceEvidence(input.groupId, requestedMediaRowIds, input.sourceRowId, excluded) : [];
     const requestedMediaIds = input.replyToMessageId ? [input.replyToMessageId] : requestedMediaEvidence.map(item => item.msg_id);
-    if (!input.hasImages && (mediaReference || resolution.intent === "image" || requestedMediaIds.length > 0) && !excluded.includes(input.userId)) {
+    if (!input.hasImages && (imageCritique || mediaReference || resolution.intent === "image" || requestedMediaIds.length > 0) && !excluded.includes(input.userId)) {
       // Explicit follow-ups keep the selected groups and their order. Other
       // visual questions retain the newest valid same-author image behavior.
       const candidates = input.replyToMessageId
         ? store.mediaByIds(input.groupId, [input.replyToMessageId], input.sourceRowId, excluded)
-        : understanding ? store.mediaByIds(input.groupId, requestedMediaIds, input.sourceRowId, excluded)
+        : understanding && (!imageCritique || requestedMediaRowIds.length > 0)
+          ? store.mediaByIds(input.groupId, requestedMediaIds, input.sourceRowId, excluded)
         : store.recentMedia(input.groupId, input.userId, input.sourceRowId, now);
       const media = candidates.slice(0, understanding ? 2 : 1);
       const missingMedia = requestedMediaEvidence.length !== requestedMediaRowIds.length ||
@@ -4292,13 +4295,15 @@ export class BotApplication {
     // A named alias and an ordinary pronoun still use member identity lookup.
     // Explicit visual wording is never reduced to a name such as "这", even
     // while a missing or ambiguous image is being resolved.
+    const imageCritique = isImageCritiqueRequest(normalizedUserInput);
     const visualImagePersonQuery = deicticImagePersonQuestion && (
       hasImageAnchor || isExplicitImagePersonQuestion(normalizedUserInput)
     );
+    const isolatedImageRequest = visualImagePersonQuery || imageCritique;
     const visualIdentityInstruction = visualImagePersonQuery
       ? "用户在问图中人物。只能根据图片可见内容回答；无法可靠确认身份时直接说明看不出来。不得把发图者、引用作者、群成员名片或外号当作图中人物。"
       : undefined;
-    const identityQuery = visualImagePersonQuery || memberProfileQueryIntent
+    const identityQuery = isolatedImageRequest || memberProfileQueryIntent
       ? undefined
       : parseMemberIdentityQuery(normalizedUserInput, groupConfig, messageContext.interactionTargets, this.botQq, {
         directedByTrustedBotMention: options.hasTrustedBotMention === true,
@@ -4354,8 +4359,12 @@ export class BotApplication {
     }
     // A picture reply is evidence for vision, not an identity target. Keep the
     // media for delivery, but do not let its sender turn into person context.
-    if (visualImagePersonQuery) {
-      messageContext = { ...messageContext, interactionTargets: [] };
+    if (isolatedImageRequest) {
+      messageContext = {
+        ...messageContext,
+        interactionTargets: [],
+        ...(imageCritique && currentMessageHasImages ? { replyContext: undefined, replyMessageId: undefined } : {}),
+      };
     }
     // Route planning may have hit a transient remote failure before this worker
     // gets a second chance to resolve the same quote. A recovered quote wins
@@ -4399,9 +4408,9 @@ export class BotApplication {
     let requestMedia: MediaCandidate[] = [];
     if (!memberProfileQueryIntent && sourceRowId !== undefined && orchestration) {
       const merged = orchestration.mergedInput(sourceRowId, groupConfig.groupId, userId);
-      normalizedUserInput = merged.text || normalizedUserInput;
+      if (!imageCritique) normalizedUserInput = merged.text || normalizedUserInput;
       requestMedia = orchestration.mediaByIds(groupConfig.groupId, contextResolution?.mediaSourceMessageIds ?? [], sourceRowId, excludedContextUsers);
-      images = uniqueConversationImages([...images, ...merged.images, ...requestMedia.flatMap(item => item.images)]);
+      images = uniqueConversationImages([...images, ...(imageCritique ? [] : merged.images), ...requestMedia.flatMap(item => item.images)]);
     }
     const expectedMediaIds = contextResolution?.mediaSourceMessageIds ?? [];
     const missingRequestMedia = expectedMediaIds.some(id => !requestMedia.some(item => item.sourceMessageId === id) &&
@@ -4429,7 +4438,7 @@ export class BotApplication {
         mediaGroupCount: requestMedia.length, imageCount: requestMedia.reduce((sum, item) => sum + item.images.length, 0) });
     }
     const hasResolvedImage = images.length > 0 || (messageContext.replyContext?.images?.length ?? 0) > 0;
-    if (missingRequestMedia || (!hasResolvedImage && (isExplicitImagePersonQuestion(normalizedUserInput) || contextResolution?.mediaSourceMessageIds.length))) {
+    if (missingRequestMedia || (!hasResolvedImage && (imageCritique || isExplicitImagePersonQuestion(normalizedUserInput) || contextResolution?.mediaSourceMessageIds.length))) {
       const missingImageText = "我没看到你指的图，引用那条图片消息或重发一下。";
       const receipt = await this.sendTextWithContext(groupConfig.groupId, missingImageText, conversationRoute);
       await this.persistAssistantContext(conversationRoute, missingImageText, receipt ? [receipt] : []);
@@ -4479,7 +4488,7 @@ export class BotApplication {
     // request. The same history is reused below for ordinary model replies.
     let causalHistory: ConversationContextTurn[] = [];
     let conversationStateHistory: ConversationContextTurn[] = [];
-    if (!memberProfileQueryIntent && conversationRoute && this.conversationContextRepository) {
+    if (!memberProfileQueryIntent && !imageCritique && conversationRoute && this.conversationContextRepository) {
       try {
         if (orchestration) {
           const since = (orchestration.sourceReceivedAt(conversationRoute.sourceRowId) ?? Date.now()) - 60 * 60_000;
@@ -4576,7 +4585,7 @@ export class BotApplication {
     );
     const localTranscriptTargetRequest = isLocalTranscriptTargetRequest(normalizedUserInput);
     const memberProfileQueryRequested = memberProfileQueryIntent;
-    const savedAliasResolution = memberProfileQueryRequested ? profileAliasResolution : explicitEvaluationTargetUserIds.length === 0 &&
+    const savedAliasResolution = memberProfileQueryRequested ? profileAliasResolution : !imageCritique && explicitEvaluationTargetUserIds.length === 0 &&
       (isPersonEvaluationRequest(normalizedUserInput, true) || localTranscriptTargetRequest || memberProfileQueryRequested)
       ? resolveSavedAliasEvaluationTarget(groupConfig, normalizedUserInput)
       : { status: "none" as const };
@@ -4628,10 +4637,10 @@ export class BotApplication {
       messageContext.interactionTargets,
       this.botQq,
     );
-    const personEvaluationRequested = isPersonEvaluationRequest(
+    const personEvaluationRequested = !imageCritique && (isPersonEvaluationRequest(
       normalizedUserInput,
       messageContext.interactionTargets.length > 0,
-    ) || savedAliasResolution.status === "ambiguous";
+    ) || savedAliasResolution.status === "ambiguous");
     const targetedMemberProfileRequested = memberProfileQueryRequested && evaluationTargetUserIds.length === 1;
     const memberQueryDiagnostics = {
       memberQueryType: memberProfileQueryRequested ? "member_profile" : "none",
@@ -4757,7 +4766,7 @@ export class BotApplication {
       | "missing_source"
       | "unavailable"
       | "read_failed";
-    if (visualImagePersonQuery) {
+    if (isolatedImageRequest) {
       // A photo's sender and its nearby discussion do not establish who is
       // pictured. Vision gets the image itself, without roster context.
       ambientGroupContextStatus = "visual_image";
@@ -4813,10 +4822,10 @@ export class BotApplication {
       }
     }
     const ambientGroupContextChars = formatRecentGroupEvidenceForMetrics(ambientGroupContext).length;
-    const conversationState = !targetedMemberProfileRequested && !visualImagePersonQuery
+    const conversationState = !targetedMemberProfileRequested && !isolatedImageRequest
       ? orchestration?.readState(conversationStateHistory, excludedContextUsers) ?? emptyConversationState()
       : emptyConversationState();
-    if (!targetedMemberProfileRequested && !visualImagePersonQuery && conversationRoute && orchestration) {
+    if (!targetedMemberProfileRequested && !isolatedImageRequest && conversationRoute && orchestration) {
       conversationState.pendingMedia = orchestration.pendingMedia(conversationRoute, excludedContextUsers);
     }
     const replyPolicy = new ReplyPolicyService();
@@ -4835,7 +4844,7 @@ export class BotApplication {
       return;
     }
     // L5 群氛围：注入的是摘要而不是原文（计划 §3/§5.2）。
-    const atmosphere = !targetedMemberProfileRequested && !visualImagePersonQuery && this.atmosphereSummarizer
+    const atmosphere = !targetedMemberProfileRequested && !isolatedImageRequest && this.atmosphereSummarizer
       ? (this.atmosphereSummarizer.getSummary(groupConfig.groupId) ?? this.atmosphereSummarizer.summarizeNow(
           groupConfig.groupId,
           this.groupTranscriptService.getRecentMessages(groupConfig.groupId, {
@@ -4865,7 +4874,7 @@ export class BotApplication {
         explicitReplyLength: Boolean(explicitReplyLengthPlan),
         // causalHistory has already passed exclusion and actual-receipt checks.
         // Isolated/visual/profile requests must not borrow expression from elsewhere.
-        recentAssistantReplies: orchestration && !visualImagePersonQuery
+        recentAssistantReplies: orchestration && !isolatedImageRequest
           ? causalHistory.filter(turn => turn.role === "assistant" && turn.deliveryId?.startsWith("outbox:"))
               .map(turn => turn.content) : undefined,
       }) : undefined, memeTags.length ? memeReplyInstruction(memeTags) : undefined]
@@ -4883,7 +4892,7 @@ export class BotApplication {
     // Generic "you tell us" and terse reactions to an explicit quote only need
     // the anchor selected for this turn. Old durable profiles would turn a
     // short prompt into a stale personal-topic answer.
-    const suppressLongTermMemory = visualImagePersonQuery || (!memberProfileTargetUserId && (
+    const suppressLongTermMemory = isolatedImageRequest || (!memberProfileTargetUserId && (
       contextResolution?.anchor?.kind === "recent_cluster" ||
       isBareOpinionRequest(normalizedUserInput) ||
       (Boolean(messageContext.replyContext) && isReferenceDependentShortReaction(normalizedUserInput))
@@ -4923,7 +4932,7 @@ export class BotApplication {
           return [];
         })
         : Promise.resolve([]),
-      visualImagePersonQuery || targetedMemberProfileRequested
+      isolatedImageRequest || targetedMemberProfileRequested
         ? Promise.resolve(undefined)
         : this.resolveRealtimeLookup(groupConfig, replyPlan, userInput.trim()),
     ]);
@@ -5002,14 +5011,14 @@ export class BotApplication {
         resolvedImageCount: resolvedImages.length,
         tier: "image_unavailable",
       });
-      const failureText = messageForAiFailure(error, "image_input");
+      const failureText = imageCritique ? "这张图没读成功，请重发原图。" : messageForAiFailure(error, "image_input");
       const failureReceipt = await this.sendTextWithContext(groupConfig.groupId, failureText, conversationRoute);
       await this.persistAssistantContext(conversationRoute, failureText, failureReceipt ? [failureReceipt] : []);
       return;
     }
     // Referenced-message image metadata is also untrusted media input. Keep it
     // out of the model payload unless this group explicitly enabled vision.
-    const replyContextForAi = targetedMemberProfileRequested ? undefined : (() => {
+    const replyContextForAi = targetedMemberProfileRequested || imageCritique ? undefined : (() => {
       if (visualImagePersonQuery && messageContext.replyContext) {
         return {
           messageId: messageContext.replyContext.messageId,
@@ -5167,7 +5176,7 @@ export class BotApplication {
       );
       if (signal?.aborted || (conversationRoute && orchestration && !orchestration.isTaskCurrent(conversationRoute.sourceRowId))) return;
       const stateSources = orchestration?.sourceMap(causalHistory, ambientGroupContext, messageContext.sourceMessageId ?? "", userId);
-      if (stateSources && messageContext.replyContext?.userId && !visualImagePersonQuery) {
+      if (stateSources && messageContext.replyContext?.userId && !isolatedImageRequest) {
         stateSources.set(messageContext.replyContext.messageId, messageContext.replyContext.userId);
       }
       if (stateSources && sourceRowId !== undefined) {

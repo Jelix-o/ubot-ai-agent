@@ -1,7 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
-import { isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isImageCritiqueRequest, isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
 import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
@@ -765,6 +765,7 @@ export class WorkerApp {
     const parsed = parseGroupMessage(this.buildEvent(message).message, this.options.botApp.getBotQq());
     const canonical = restoreCanonicalMessageSegments(message.canonical_segments_json);
     const plainText = canonical ? structuredRequestText(canonical) : message.text.trim();
+    const imageCritique = canonical && (parsed.hasAtBot || parsed.replyMessageId) && isImageCritiqueRequest(plainText);
     const addressedWorkProfileQuestion = canonical && (parsed.hasAtBot || parsed.replyMessageId) && parseMemberWorkProfileQuestion(plainText);
     const correction = canonical && parsed.hasAtBot && !parsed.images.length && !parsed.verifiedMentionUserIds.length &&
       parseMemberWorkProfileCorrection(plainText);
@@ -849,7 +850,9 @@ export class WorkerApp {
     const quoteTextRow = canonical && parsed.replyMessageId ? offered.find(row => row.msg_id === parsed.replyMessageId && row.text.trim() && !parseImages(row.images_json).length) : undefined;
     const host = { sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" } satisfies Pick<RequestUnderstanding, "sourceRowIds" | "missingFields" | "modelId" | "model">;
     let result: RequestUnderstanding;
-    if (addressedWorkProfileQuestion || workProfileAnchor) {
+    if (imageCritique) {
+      result = { ...host, action: "vision", relation: parsed.replyMessageId ? "follow_up" : "new" };
+    } else if (addressedWorkProfileQuestion || workProfileAnchor) {
       result = { ...host, action: "chat", relation: workProfileAnchor ? "follow_up" : "new",
         sourceRowIds: workProfileAnchor ? [workProfileAnchor.id, message.id] : host.sourceRowIds };
     } else if (evaluationLabel !== undefined || evaluationAnchorRow) {
@@ -893,7 +896,7 @@ export class WorkerApp {
     const explicitOpinions = explicitSelfFollowUp ? opinionContextCandidates(input) : [];
     if (explicitSelfFollowUp && !parsed.replyMessageId && !input.facts.attachmentCount && explicitOpinions.length !== 1 && !result.opinionAnchorRowId) {
       result = { action: "clarify", relation: "follow_up", sourceRowIds: [message.id], missingFields: [], modelId: "host", model: "host" };
-    } else if (result.action !== "member_evaluation" && !targetOnly && !addressedWorkProfileQuestion && !workProfileAnchor) {
+    } else if (result.action !== "member_evaluation" && !targetOnly && !imageCritique && !addressedWorkProfileQuestion && !workProfileAnchor) {
       result = retainRequestContext(result, input);
     }
     // A new independent question cannot inherit old text merely because it was offered.

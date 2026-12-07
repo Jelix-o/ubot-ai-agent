@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SharedDb, IngressMessageRow } from "../shared/sqlite.js";
+import { isImageCritiqueRequest } from "./member-evaluation-request.js";
 import { REQUEST_ACTIONS, REQUEST_MISSING_FIELDS, requestMediaSourceRowIds, type RequestUnderstanding } from "./request-understanding.js";
 
 interface RouteRow { source_row_id: number; status: "classifying" | "classified" | "unavailable"; lease_token: string | null; lease_expires_at: number | null; result_json: string | null; error_code: string | null }
@@ -144,7 +145,7 @@ export class RequestIntentRepository {
   latestMemberEvaluation(message: IngressMessageRow): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
     const row = this.latestAddressedMessage(message);
     const result = row && this.get(row.id)?.result;
-    if (row && result?.action === "member_evaluation" && result.modelId === "host") {
+    if (row && result?.action === "member_evaluation" && result.modelId === "host" && !isImageCritiqueRequest(row.text)) {
       return { row, result };
     }
   }
@@ -156,7 +157,8 @@ export class RequestIntentRepository {
         AND o.sent_at BETWEEN ? AND ? AND m.group_id=o.group_id AND m.id<?
       ORDER BY o.id DESC LIMIT 1`).get(message.group_id, replyId, message.created_at - PENDING_REQUEST_TTL_MS, message.created_at, message.id) as unknown as IngressMessageRow | undefined;
     const result = row && this.get(row.id)?.result;
-    if (row && result?.action === "member_evaluation" && result.modelId === "host" && !this.shared.isRetracted(row.group_id, row.msg_id)) return { row, result };
+    if (row && result?.action === "member_evaluation" && result.modelId === "host" &&
+        !isImageCritiqueRequest(row.text) && !this.shared.isRetracted(row.group_id, row.msg_id)) return { row, result };
     return undefined;
   }
 

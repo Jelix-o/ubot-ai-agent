@@ -19,7 +19,14 @@ export function parseMemberWorkProfileCorrection(text: string): { subject: strin
   return match ? { subject: match[1]!.trim(), userId: match[2]! } : undefined;
 }
 
+export function isImageCritiqueRequest(text: string): boolean {
+  const clean = text.normalize("NFKC").replace(/^(?:@\d+\s+)+/u, "").replace(/\s+/gu, "");
+  return /^(?:(?:请问|请你?|麻烦你?|帮我)[,，:：]?)*(?:给|对)?(?:这个|这张|那张|刚发的|刚才发的|上面那张|引用的)?(?:图片|图|截图)(?:怎么评价|怎么样|如何评价|说两句|评一下|点评一下)[?？。！!]*$/u.test(clean) ||
+    /^(?:(?:请问|请你?|麻烦你?|帮我)[,，:：]?)*(?:评价|点评|锐评|评一评|评评)(?:一下|下)?(?:一下[，,])?(?:(?:这|那)(?:张|个)|(?:刚才|刚|上面)(?:发的|那张|的)|(?:我|他|她)刚发的|引用的)?(?:图片|截图|图)(?:吧|呗|呢|吗)?[?？。！!]*$/u.test(clean);
+}
+
 export function memberEvaluationLabel(text: string, hasMemberTarget: boolean): string | undefined {
+  if (isImageCritiqueRequest(text)) return undefined;
   const clean = text.normalize("NFKC").trim();
   const grouped = /^(?:请问(?:一下)?\s*|想问(?:一下)?\s*)?(?:群里|本群|我们群)(?:的)?\s*(.*)$/u.exec(clean);
   const body = (grouped?.[1] ?? clean).trim();

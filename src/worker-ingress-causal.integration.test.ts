@@ -2362,6 +2362,83 @@ test("unified replay: employer and pay questions use the corrected member's appr
 
 const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.prepare("SELECT id, text, status, reply_to FROM outbox ORDER BY id").all() as Array<{ id: number; text: string; status: string; reply_to: string }>;
 
+test("unified replay: picture critiques reach vision and a reply to the critique stays ordinary chat", async t => {
+  const f = conversationReplay(t, { manualIdentities: [{ userIds: ["20002"], names: ["图片作者", "这张图"] }] });
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  const image = f.add("", "20002", { passive: true, imageUrl: "https://example.test/quoted.png", image: true });
+  const request = f.add("评价下这张图", USER_ID, { replyToMessageId: image.id, elapsed: 41_000 });
+  f.ai.replies.push({ text: "左边的留白比右边多，主体很突出。" });
+  await u.run(request);
+  assert.equal(u.inputs.length, 0);
+  assert.deepEqual(f.ai.calls[0]?.images?.map(item => item.url), ["https://example.test/quoted.png"]);
+  assert.deepEqual(f.identity().interactionTargets ?? [], []);
+  assert.deepEqual(f.identity().memberProfiles ?? [], []);
+  assert.equal(f.identity().manualIdentities?.some(item => item.userIds.includes("20002")) ?? false, false);
+  assert.equal(f.identity().replyContext, undefined);
+  assert.equal(identityOutbox(f).at(-1)?.reply_to, request.id);
+  f.ack();
+  const result = `receipt-${identityOutbox(f).at(-1)!.id}`;
+  const reaction = f.add("fw", "20002", { replyToMessageId: result });
+  f.ai.replies.push({ text: "你觉得哪里评偏了？" });
+  await u.run(reaction);
+  const repo = new RequestIntentRepository(f.db);
+  assert.equal(repo.get(request.input.sourceRowId)?.result?.action, "vision");
+  assert.equal(repo.get(reaction.input.sourceRowId)?.result?.action, "chat");
+  assert.equal(repo.pending(GROUP_ID, "20002", reaction.input.nowMs), undefined);
+  assert.equal(f.ai.calls[1]?.images?.length ?? 0, 0);
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /评偏了/);
+});
+
+test("unified replay: an old picture critique cannot revive an erroneous member clarification", async t => {
+  const f = conversationReplay(t);
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  const image = f.add("", "20002", { image: true, passive: true });
+  const request = f.add("评价下这张图", USER_ID, { replyToMessageId: image.id });
+  const id = request.input.sourceRowId;
+  const repo = new RequestIntentRepository(f.db);
+  const lease = repo.claim(id);
+  assert.equal(lease.state, "claimed");
+  if (lease.state !== "claimed") return;
+  assert.equal(repo.complete(id, lease.token, {
+    action: "member_evaluation", relation: "new", sourceRowIds: [id], missingFields: ["target"], modelId: "host", model: "host",
+  }), true);
+  const outboxId = f.db.enqueueOutbox(GROUP_ID, request.id, "请 @ 那位群友");
+  f.db.db.prepare("UPDATE outbox SET request_source_row_id=? WHERE id=?").run(id, outboxId);
+  f.ack();
+  const reaction = f.add("fw", "20002", { replyToMessageId: `receipt-${outboxId}` });
+  await u.run(reaction);
+  assert.equal(repo.get(reaction.input.sourceRowId)?.result?.action, "chat");
+  assert.equal(repo.pending(GROUP_ID, "20002", reaction.input.nowMs), undefined);
+  assert.equal(f.ai.calls.length, 1);
+});
+
+test("unified replay: picture critique respects attachment priority and image availability", async t => {
+  for (const scenario of ["attached", "own recent", "other recent", "recalled", "unreadable", "quoted text", "disabled"]) {
+    await t.test(scenario, async t => {
+      const pipeline = scenario === "unreadable" ? new ImagePipeline({ localizeDataUrl: async () => undefined }) : undefined;
+      const f = conversationReplay(t, { visionEnabled: scenario !== "disabled" }, false, undefined, pipeline);
+      const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+      const image = f.add(scenario === "quoted text" ? "这条是文字消息" : "", scenario === "own recent" ? USER_ID : "20002", {
+        passive: true, image: scenario !== "quoted text", imageUrl: "https://example.test/previous.png",
+      });
+      if (scenario === "recalled") f.db.markRetracted(GROUP_ID, image.id, image.input.nowMs);
+      const request = f.add("点评一下这张图片", USER_ID, {
+        replyToMessageId: scenario === "own recent" || scenario === "other recent" ? undefined : image.id,
+        ...(scenario === "attached" ? { image: true, imageUrl: "https://example.test/current.png" } : {}),
+      });
+      await u.run(request);
+      assert.equal(u.inputs.length, 0);
+      if (scenario === "attached" || scenario === "own recent") {
+        const url = scenario === "attached" ? "https://example.test/current.png" : "https://example.test/previous.png";
+        assert.deepEqual(f.ai.calls[0]?.images?.map(item => item.url), [url]);
+      } else {
+        assert.equal(f.ai.calls.length, 0);
+        assert.match(identityOutbox(f).at(-1)?.text ?? "", scenario === "disabled" ? /未开启图片理解/ : /引用|重发/);
+      }
+    });
+  }
+});
+
 test("member evaluation resumes from a rapid bare mention and remembers the verified member after restart", async t => {
   const f = conversationReplay(t, {
     manualIdentities: [{ userIds: ["20002"], names: ["成员甲"] }, { userIds: ["20003"], names: ["成员乙"] }],
