@@ -78,6 +78,44 @@ export class DailyReportService {
     return this.store.getReportOutput(groupId, dayKey);
   }
 
+  async getArchivedEveningRanking(group: GroupBotConfig, userId: string, now = new Date()): Promise<{
+    startDay: string; endDay: string; clock: string; listed: number; unlisted: number; missing: number;
+  }> {
+    const clock = group.dailyReportTime === "17:59" ? "17:59" : "18:00";
+    const endOffset = beijingClock(now) >= clock ? 0 : -1;
+    const days = Array.from({ length: 30 }, (_, index) => beijingDateKey(beijingDayStart(now, endOffset - 29 + index)));
+    const reports = await Promise.all(days.map(day => this.getDeliveredReport(group.groupId, day)));
+    let listed = 0;
+    let unlisted = 0;
+    for (const [index, report] of reports.entries()) {
+      const day = days[index]!;
+      if (!report) continue;
+      const sentAt = new Date(report.sentAt);
+      if (!Number.isFinite(sentAt.getTime()) || beijingDateKey(sentAt) !== day || beijingClock(sentAt) !== clock) continue;
+      const [year, month, date] = day.split("-");
+      const lines = report.renderedText.trim().split(/\r?\n/u);
+      if (!lines[0]?.startsWith(year + "年" + month + "月" + date + "日 " + clock + " ")) continue;
+      const topIndex = lines.findIndex((line, i) => i >= 2 && /^发言 TOP[1-9]\d*$/u.test(line));
+      const participantCount = /^活跃人数 (\d+) 人$/u.exec(lines[topIndex - 2] ?? "");
+      if (!participantCount) continue;
+      if (Number(participantCount[1]) === 0 && lines[topIndex + 1] === "今天群里还没人卷出存在感" && lines.length === topIndex + 2) {
+        unlisted++;
+        continue;
+      }
+      const rows = lines.slice(topIndex + 1);
+      const limit = Number(lines[topIndex]!.slice("发言 TOP".length));
+      if (rows.length !== Math.min(limit, Number(participantCount[1]))) continue;
+      const ids = rows.map((row, i) => {
+        const item = /^(\d+)\. (?:.+（(\d+)）|(\d+)) [1-9]\d* 条$/u.exec(row);
+        return Number(item?.[1]) === i + 1 ? item?.[2] ?? item?.[3] : undefined;
+      });
+      if (ids.includes(undefined) || new Set(ids).size !== ids.length) continue;
+      if (ids.includes(userId)) listed++;
+      else unlisted++;
+    }
+    return { startDay: days[0]!, endDay: days[29]!, clock, listed, unlisted, missing: days.length - listed - unlisted };
+  }
+
   async clearStore(): Promise<void> {
     await this.store.clearAll();
   }

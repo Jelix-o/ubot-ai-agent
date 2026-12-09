@@ -2358,9 +2358,92 @@ test("unified replay: employer and pay questions use the corrected member's appr
   await u.run(f.add("不是成员乙，是成员甲 qq 20003"));
   assert.equal(f.ai.calls.length, 3);
   assert.match(identityOutbox(f).at(-1)?.text ?? "", /唯一.*要查询的群友/);
+
+  await u.run(f.add("成员甲是那家公司的"));
+  assert.deepEqual(f.identity().groupMemories?.map(item => item.id), ["profile-a"]);
+  assert.deepEqual(f.ai.calls.at(-1)?.history, []);
+  assert.equal(f.identity().ambientGroupContext, undefined);
+  assert.equal(u.inputs.length, 0);
 });
 
 const identityOutbox = (f: ReturnType<typeof conversationReplay>) => f.db.db.prepare("SELECT id, text, status, reply_to FROM outbox ORDER BY id").all() as Array<{ id: number; text: string; status: string; reply_to: string }>;
+
+test("unified replay: scoped member portraits and corrections use only the requested member", async t => {
+  const f = conversationReplay(t, { manualIdentities: [
+    { userIds: ["20002"], names: ["成员甲"] }, { userIds: ["20003"], names: ["成员乙"] },
+  ] });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [
+    { user_id: 20002, card: "成员甲" }, { user_id: 20003, card: "成员乙" },
+  ]);
+  const u = unifiedReplay(t, f, () => ({ action: "clarify", missingFields: ["target", "instruction"] }));
+  f.add("我试了两种接口方案", "20002", { passive: true });
+  f.add("我把测试结果发一下", "20002", { passive: true });
+  f.add("我整理了一些烘焙步骤", "20003", { passive: true });
+  f.add("周末还会试别的面包", "20003", { passive: true });
+  f.add("发问者在聊无关项目", USER_ID, { passive: true });
+  for (const input of ["你总结下成员甲是不是2026年全年摸鱼", "2026年度成员甲的群内形象，请概括总结成20字以内的一句话"]) {
+    await u.run(f.add(input));
+    assert.equal(identityOutbox(f).at(-1)?.text, "仅有近7天记录，无法概括全年。");
+  }
+  assert.equal(f.ai.calls.length, 0);
+
+  f.ai.replies.push({ text: "常分享烘焙步骤。" });
+  await u.run(f.add("我要“成员乙”的群内形象，然后请总结成20字以内的一句话"));
+  const first = identityOutbox(f).at(-1)!;
+  assert.equal(first.text, "近7天，常分享烘焙步骤。");
+  assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20003");
+  f.ack();
+  f.add("", USER_ID, { passive: true, image: true });
+
+  f.ai.replies.push({ text: "常分享接口测试。" });
+  const replyToMessageId = "receipt-" + first.id;
+  await u.run(f.add("我要成员甲的不是我的", USER_ID, { replyToMessageId }));
+  assert.equal(identityOutbox(f).at(-1)?.text, "近7天，常分享接口测试。");
+  assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20002");
+  assert.ok(f.identity().recentGroupEvidence?.every(row => row.userId === "20002"));
+  assert.deepEqual(f.ai.calls.at(-1)?.history, []);
+  assert.equal(f.ai.calls.at(-1)?.images?.length ?? 0, 0);
+
+  f.ai.replies.push({ text: "这段回答故意超过了短评允许的字数，模型还给出了第二句。另一句。" });
+  await u.run(f.add("我要成员乙的群内形象，然后请总结成20字以内的一句话"));
+  assert.ok(Array.from(identityOutbox(f).at(-1)!.text).length <= 20);
+  assert.equal(f.identity().recentGroupEvidenceTargetUserId, "20003");
+  await u.run(f.add("我要成员甲的不是我的", "20004", { replyToMessageId }));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /哪方面/);
+  assert.equal(u.inputs.length, 0);
+
+  await u.run(f.add("这个怎么弄"));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /谁或哪一项/);
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE kind!='text'").get()?.count, 0);
+});
+
+test("unified replay: a recent evening ranking query uses archived reports instead of today's ranking", async t => {
+  const f = conversationReplay(t, {
+    dailyReportTime: "17:59", manualIdentities: [{ userIds: ["20002"], names: ["成员甲"] }],
+  });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员甲" }]);
+  const liveCalls: string[] = [];
+  f.bot.setChatRankingService({
+    isRolloutEnabled: () => true, async cleanup() {},
+    async send(args) { liveCalls.push(args.period ?? ""); return { status: "queued" } as never; },
+  });
+  const reads: string[] = [];
+  (f.bot as any).dailyReportService.getArchivedEveningRanking = async (group: GroupBotConfig, id: string) => {
+    reads.push(group.groupId, id);
+    return { startDay: "2026-11-09", endDay: "2026-12-08", clock: "17:59", listed: 22, unlisted: 0, missing: 8 };
+  };
+  const u = unifiedReplay(t, f, () => ({ action: "chat_ranking" }));
+  await u.run(f.add("你调取最近30天每天下午六点发言排行版记录，你看下成员甲是不是每天都在榜"));
+  assert.deepEqual(reads, [GROUP_ID, "20002"]);
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /上榜 22 天.*未上榜 0 天.*榜单 8 天/);
+  assert.equal(u.inputs.length, 0);
+  assert.deepEqual(liveCalls, []);
+  await u.run(f.add("想查最近21天的发言排名"));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /历史榜可查/);
+  assert.deepEqual(liveCalls, []);
+  await u.run(f.add("今天群聊排行榜"));
+  assert.deepEqual(liveCalls, ["today"]);
+});
 
 test("unified replay: picture critiques reach vision and a reply to the critique stays ordinary chat", async t => {
   const f = conversationReplay(t, { manualIdentities: [{ userIds: ["20002"], names: ["图片作者", "这张图"] }] });

@@ -13,6 +13,45 @@ import { V3StateRepository } from "./v3-state-repository.js";
 
 const TEST_STATE_KEY = "0".repeat(64);
 
+test("archived evening ranking counts valid reports by account and excludes today before broadcast", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "archived-evening-ranking-"));
+  const db = new SharedDb(path.join(root, "state.db"));
+  t.after(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+  const repo = new V3StateRepository(db, { stateEncryptionKey: TEST_STATE_KEY });
+  const store = new DailyReportStore("unused", repo);
+  const service = new DailyReportService(store, {} as never);
+  const group = { groupId: "group-a", dailyReportTime: "17:59" } as GroupBotConfig;
+  const save = (dayKey: string, id: string, groupId = group.groupId, clock = "17:59", row = true) => {
+    const [year, month, day] = dayKey.split("-");
+    return store.saveReportOutput({
+      groupId, dayKey, sentAt: new Date(dayKey + "T" + clock + ":00+08:00").toISOString(),
+      renderedText: [
+        year + "年" + month + "月" + day + "日 " + clock + " 星期一 下午好，摸鱼人",
+        "下班了", "今日消息 8 条", "活跃人数 1 人", "最热时段 14:00", "发言 TOP1",
+        row ? "1. 同名成员（" + id + "） 8 条" : "榜单残缺",
+      ].join("\n"),
+    });
+  };
+  const today = new Date("2026-12-09T14:47:00+08:00");
+  let weekdayReports = 0;
+  for (let offset = 30; offset > 0; offset--) {
+    const day = new Date(Date.parse("2026-12-09T00:00:00Z") - offset * 86_400_000);
+    if (day.getUTCDay() === 0 || day.getUTCDay() === 6) continue;
+    await save(day.toISOString().slice(0, 10), "20002");
+    weekdayReports++;
+  }
+  assert.equal(weekdayReports, 22);
+  await save("2026-12-09", "20002");
+  const before = await service.getArchivedEveningRanking(group, "20002", today);
+  assert.deepEqual(before, { startDay: "2026-11-09", endDay: "2026-12-08", clock: "17:59", listed: 22, unlisted: 0, missing: 8 });
+  await save("2026-12-08", "20003");
+  await save("2026-12-07", "20002", group.groupId, "18:10");
+  await save("2026-12-04", "20002", group.groupId, "17:59", false);
+  await save("2026-12-06", "20002", "group-b");
+  const after = await service.getArchivedEveningRanking(group, "20002", new Date("2026-12-09T18:01:00+08:00"));
+  assert.deepEqual(after, { startDay: "2026-11-10", endDay: "2026-12-09", clock: "17:59", listed: 19, unlisted: 1, missing: 10 });
+});
+
 test("V3 live summaries reuse retained ingress when scheduled reports are off, excluding recalls, commands, bots and the query itself", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "live-summary-ingress-"));
   const db = new SharedDb(path.join(root, "state.db"));

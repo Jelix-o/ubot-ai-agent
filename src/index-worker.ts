@@ -1,7 +1,7 @@
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import { clearLocalImageAction, imageDetailsFromUnderstanding, isExplicitSelfFollowUp, isNonExecutingRequest, opinionContextCandidates, requestMediaSourceRowIds, retainQuotedSummaryContext, retainRequestContext, validateRequestUnderstanding, type RequestUnderstanding, type RequestUnderstandingRouter, type RequestUnderstandingInput } from "./services/request-understanding.js";
-import { isImageCritiqueRequest, isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationLabel, memberEvaluationSupplement, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
+import { isImageCritiqueRequest, isIncompleteLivestreamQuestion, isMemberEvaluationPronoun, isPendingCancellation, memberEvaluationCorrectionLabel, memberEvaluationLabel, memberEvaluationSupplement, parseMemberWorkProfileCorrection, parseMemberWorkProfileQuestion, structuredRequestText } from "./services/member-evaluation-request.js";
 import { isSelfAvatarTargetText } from "./services/avatar-edit-request.js";
 import { ChatRankingService } from "./services/chat-ranking-service.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
@@ -749,7 +749,7 @@ export class WorkerApp {
       }
     }
     const hasMemberTarget = Boolean(parsed?.verifiedMentionUserIds.some(id => /^\d+$/u.test(id)) || (reply && !repliesToBot));
-    if (!(segments && memberEvaluationLabel(text, hasMemberTarget) !== undefined) &&
+    if (!(segments && (memberEvaluationLabel(text, hasMemberTarget) !== undefined || memberEvaluationCorrectionLabel(text))) &&
         await this.options.botApp.isLocallyRoutableRequest?.(this.buildEvent(message))) return false;
     if (/^(?:你好|嗨|在吗|早|晚安|谢谢|好的)[!！?？。\s]*$/u.test(message.text.trim())) return false;
     if (!(await this.options.botApp.requestUnderstandingPolicy(this.buildEvent(message))).allowed) return false;
@@ -830,13 +830,18 @@ export class WorkerApp {
       !trustedMemberMentions.length;
     const quotedEvaluation = policy.includeRecent && parsed.replyMessageId
       ? this.requestIntents.quotedMemberEvaluation(message, parsed.replyMessageId) : undefined;
+    const evaluationCorrection = canonical && (parsed.hasAtBot || parsed.replyMessageId)
+      ? memberEvaluationCorrectionLabel(plainText) : undefined;
     const supplement = canonical && !input.facts.attachmentCount && (targetOnly ||
       Boolean(!plainText && memberReply) ||
       Boolean(quotedEvaluation && memberEvaluationSupplement(plainText)));
     const needsPendingEvaluation = supplement && pending?.result.action === "member_evaluation" &&
       (!parsed.replyMessageId || memberReply);
-    const latestEvaluation = policy.includeRecent && (needsPendingEvaluation || (pronounFollowUp && !parsed.replyMessageId))
+    const latestEvaluation = policy.includeRecent && (needsPendingEvaluation || ((pronounFollowUp || evaluationCorrection) && !parsed.replyMessageId))
       ? this.requestIntents.latestMemberEvaluation(message) : undefined;
+    const correctionCandidate = parsed.replyMessageId ? quotedEvaluation : latestEvaluation;
+    const correctionAnchor = evaluationCorrection && correctionCandidate?.row.user_id === message.user_id
+      ? correctionCandidate : undefined;
     const pendingEvaluation = needsPendingEvaluation && latestEvaluation?.row.id === pending?.sourceRowId
       ? latestEvaluation : undefined;
     const continuation = pronounFollowUp && (parsed.replyMessageId ? quotedEvaluation : latestEvaluation);
@@ -855,6 +860,10 @@ export class WorkerApp {
     } else if (addressedWorkProfileQuestion || workProfileAnchor) {
       result = { ...host, action: "chat", relation: workProfileAnchor ? "follow_up" : "new",
         sourceRowIds: workProfileAnchor ? [workProfileAnchor.id, message.id] : host.sourceRowIds };
+    } else if (evaluationCorrection) {
+      const originalRowId = correctionAnchor?.result.sourceRowIds.find(id => id !== correctionAnchor.row.id);
+      result = { ...host, action: "member_evaluation", relation: correctionAnchor ? "follow_up" : "new",
+        sourceRowIds: correctionAnchor ? [...new Set([correctionAnchor.row.id, ...(originalRowId ? [originalRowId] : []), message.id])] : host.sourceRowIds };
     } else if (evaluationLabel !== undefined || evaluationAnchorRow) {
       result = { ...host, action: "member_evaluation", relation: evaluationAnchorRow ? inheritedEvaluation ? "follow_up" : "supplement" : "new",
         sourceRowIds: evaluationAnchorRow ? [evaluationAnchorRow.id, message.id] : host.sourceRowIds };
@@ -1024,9 +1033,11 @@ export class WorkerApp {
       } else if (understanding.action === "member_evaluation") {
         const inheritedTargetUserId = understanding.relation === "follow_up" && evidence[0]
           ? this.requestIntents.get(evidence[0].id)?.result?.memberEvaluationTargetUserId : undefined;
+        const previousRequestTexts = evidence.filter(row => row?.user_id === message.user_id)
+          .map(row => structuredRequestText(restoreCanonicalMessageSegments(row!.canonical_segments_json) ?? [row!.text]));
         const outcome = await this.options.botApp.handleMemberEvaluation(this.buildEvent(message), {
           sourceRowId: message.id, receivedAt: message.created_at,
-          supplement: understanding.relation === "supplement", inheritedTargetUserId,
+          supplement: understanding.relation === "supplement", inheritedTargetUserId, previousRequestTexts,
         }, controller.signal);
         waiting = outcome === "waiting";
         this.requestIntents.recordMemberEvaluationOutcome(message.id, outcome || undefined);
