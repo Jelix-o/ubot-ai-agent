@@ -2436,6 +2436,9 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   await u.run(f.add("你调取最近30天每天下午六点发言排行版记录，你看下成员甲是不是每天都在榜"));
   assert.deepEqual(reads, [GROUP_ID, "20002"]);
   assert.match(identityOutbox(f).at(-1)?.text ?? "", /上榜 22 天.*未上榜 0 天.*榜单 8 天/);
+  await u.run(f.add("你调取最近30天发言排行榜记录，你看下成员甲是不是每天都在榜"));
+  assert.deepEqual(reads, [GROUP_ID, "20002", GROUP_ID, "20002"]);
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /17:59.*\n上榜 22 天.*未上榜 0 天.*榜单 8 天/);
   assert.equal(u.inputs.length, 0);
   assert.deepEqual(liveCalls, []);
   await u.run(f.add("想查最近21天的发言排名"));

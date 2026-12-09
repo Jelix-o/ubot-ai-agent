@@ -33,7 +33,8 @@ export interface ArchivedChatRankingRequest {
 
 export function parseArchivedChatRankingRequest(text: string): ArchivedChatRankingRequest | undefined {
   const clean = text.normalize("NFKC").trim();
-  const match = /^(?:(?:请你?|麻烦你?|帮我|给我|你)\s*)?(?:(?:调取|查看|查一下|查|看一下|看看)\s*)?(?:最近|近|过去)\s*(?:30|三十)\s*天\s*(?:的)?\s*每[天日]\s*(?:的)?\s*(?:(?:下午|傍晚)\s*(?:6|六)\s*点(?:钟)?|18:00)\s*(?:的)?\s*(?:(?:本群|群聊|聊天|群里)\s*)?发言(?:排行榜|排行版|排行|榜单|榜)(?:记录)?[,，、。；;\s]*(?:你)?(?:帮我)?(?:看一下|看下|看看|查一下|统计一下)?\s*["“「]?([\p{L}\p{N}_· -]{0,24}?)["”」]?\s*(?:是不是|是否|有没有)?\s*(?:每天|每日)(?:都)?(?:在榜(?:单上)?|上榜)[?？。！!]*$/u.exec(clean);
+  // A request for daily archived rankings can leave the evening broadcast time implicit.
+  const match = /^(?:(?:请你?|麻烦你?|帮我|给我|你)\s*)?(?:(?:调取|查看|查一下|查|看一下|看看)\s*)?(?:最近|近|过去)\s*(?:30|三十)\s*天\s*(?:的)?\s*(?:每[天日]\s*(?:的)?\s*)?(?:(?:(?:下午|傍晚)\s*(?:6|六)\s*点(?:钟)?|18:00)\s*(?:的)?\s*)?(?:(?:本群|群聊|聊天|群里)\s*)?发言(?:排行榜|排行版|排行|榜单|榜)(?:记录)?[,，、。；;\s]*(?:你)?(?:帮我)?(?:看一下|看下|看看|查一下|统计一下)?\s*["“「]?([\p{L}\p{N}_· -]{0,24}?)["”」]?\s*(?:是不是|是否|有没有)?\s*(?:每天|每日)(?:都)?(?:在榜(?:单上)?|上榜)[?？。！!]*$/u.exec(clean);
   return match ? { label: match[1]!.trim() } : undefined;
 }
 
