@@ -1,6 +1,41 @@
 import { beijingDayStart } from "./beijing-calendar.js";
 
 export type ChatRankingPeriod = "today" | "yesterday" | "recent_hour";
+export const MAX_CHAT_RANKING_DAYS = 30;
+
+export function isChatRankingDayCount(days: number): boolean {
+  return Number.isInteger(days) && days >= 1 && days <= MAX_CHAT_RANKING_DAYS;
+}
+
+const DAY_COUNT = "([+-]?\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千万]+)";
+
+function readRankingDays(value: string): number {
+  if (/^[+-]?\d/u.test(value)) return value.includes(".") ? NaN : Number(value);
+  const digits = "零一二三四五六七八九";
+  const normalized = value.replace("两", "二").replace("〇", "零");
+  if (/^[零一二三四五六七八九]$/u.test(normalized)) return digits.indexOf(normalized);
+  const tens = /^([二三四五六七八九]?)十([一二三四五六七八九]?)$/u.exec(normalized);
+  return tens ? (tens[1] ? digits.indexOf(tens[1]) : 1) * 10 + (tens[2] ? digits.indexOf(tens[2]) : 0) : NaN;
+}
+
+export function parseChatRankingDays(text: string): number | undefined {
+  const match = new RegExp("^(?:最近|过去|近)?\\s*" + DAY_COUNT + "\\s*天$", "u").exec(text.normalize("NFKC").trim());
+  return match ? readRankingDays(match[1]!) : undefined;
+}
+
+export function naturalChatRankingDays(text: string): number | undefined {
+  const clean = text.normalize("NFKC").trim().replace(/[？?。！!吧呢呀]+$/u, "");
+  const match = new RegExp(
+    "^(?:(?:请|想|帮我|麻烦|给我|你)\\s*)*(?:(?:查(?:看|一下)?|看(?:看|一下)?|统计(?:一下)?|调取|给)\\s*)?" +
+    "(?:最近|过去|近)\\s*" + DAY_COUNT + "\\s*天\\s*(?:的)?\\s*" +
+    "(?:(?:本群|群友|群里|群内)\\s*(?:的)?\\s*)?(?:发言|聊天|消息|水群)(?:条数|数量|次数)?" +
+    "(?:排行榜|排行|排名|榜单|榜)(?:记录)?(?:[,，、。；;\\s]+(?:并|再)?(?:帮我)?(?:看看|看一下|看下|统计一下|统计|算算|查一下)?\\s*" +
+    "(?:我|本人)(?:拿了|拿过|排过|的)?(?:几次|多少次)?(?:前三(?:名)?|第一(?:名)?|第二(?:名)?|第三(?:名)?)(?:[、和及与\\s]*(?:第一|第二|第三)(?:名)?)*(?:各)?(?:拿了|拿过|排过)?(?:几次|多少次|次数)?)?$",
+    "u",
+  ).exec(clean);
+  return match ? readRankingDays(match[1]!) : undefined;
+}
+
 export function parseChatRankingPeriod(text: string): ChatRankingPeriod | undefined {
   if (/^(?:今天|今日)?$/u.test(text.trim())) return "today";
   if (/^(?:昨天|昨日)$/u.test(text.trim())) return "yesterday";

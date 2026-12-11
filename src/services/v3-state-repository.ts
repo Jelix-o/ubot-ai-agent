@@ -9,6 +9,8 @@ import {
 import type { GroupBotConfig, GroupsConfigFile, SkillDefinition, SystemSettings } from "../types.js";
 import type { GroupMemory, KnowledgeBaseEntry, KnowledgePack, ScheduledReminderTask } from "../types.js";
 import type { SharedDb } from "../shared/sqlite.js";
+import { beijingDateKey, beijingDayStart } from "../utils/beijing-calendar.js";
+import { isChatRankingDayCount, MAX_CHAT_RANKING_DAYS } from "../utils/chat-ranking-request.js";
 import { HUIXIAN_CONVERSATION_REVISION, PREVIOUS_HUIXIAN_CONVERSATION_REVISIONS, upgradeHuixianConversationProfile } from "../persona/huixian-conversation-policy.js";
 import { validateV3CapabilityPolicy } from "./capability-policy-service.js";
 import { isRetiredModel, isRetiredModelId, removeRetiredGroupModel, removeRetiredModels, RETIRED_GEMINI_MODEL_IDS } from "./retired-models.js";
@@ -21,6 +23,37 @@ const GROUP_VISION_ENABLED_MIGRATION_META_KEY = "group_vision_enabled_v3_0_18";
 const GROUP_VISION_ENABLED_MIGRATION_VERSION = "complete";
 const GROUP_ROAST_MODE_RETIREMENT_MIGRATION_META_KEY = "group_roast_mode_retired_v3_0_49";
 const GROUP_ROAST_MODE_RETIREMENT_MIGRATION_VERSION = "complete";
+const RAW_MESSAGE_RETENTION_MS = 7 * 86_400_000;
+const BEIJING_MESSAGE_DAY = "date(m.created_at / 1000, 'unixepoch', '+8 hours')";
+const CHAT_SUMMARY_MESSAGE = `m.is_bot_msg = 0 AND m.user_id <> m.self_id
+  AND (m.processable = 1 OR m.drop_reason = 'rate_limited')
+  AND ltrim(m.text) NOT LIKE '#%'
+  AND NOT (lower(trim(m.text)) = '/bt' OR lower(ltrim(m.text)) LIKE '/bt %')
+  AND NOT EXISTS (SELECT 1 FROM participation_decisions p WHERE p.source_row_id = m.id AND p.action = 'admin_command')
+  AND NOT EXISTS (SELECT 1 FROM retracted r WHERE r.msg_key = m.group_id || ':' || m.msg_id)
+  AND (
+    trim(m.text, char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)) <> ''
+    OR json_array_length(CASE WHEN json_valid(m.images_json) THEN m.images_json ELSE '[]' END) > 0
+  )`;
+
+interface ChatRankingCoverage {
+  covered_after: number;
+  archived_through: number;
+}
+
+export interface V3ChatRankingDayCount {
+  day_key: string;
+  user_id: string;
+  message_count: number;
+  latest_at: number;
+}
+
+export interface V3ChatRankingDays {
+  requestedStart: string;
+  endDay: string;
+  coveredStart?: string;
+  counts: V3ChatRankingDayCount[];
+}
 
 export interface V3CapabilityPolicy {
   version: number;
@@ -1069,13 +1102,8 @@ export class V3StateRepository {
       `SELECT user_id, sender_card, sender_nickname, text, images_json, created_at
          FROM messages m
         WHERE group_id = ? AND created_at >= ? AND created_at < ?
-          AND is_bot_msg = 0 AND user_id <> self_id
-          AND (processable = 1 OR drop_reason = 'rate_limited')
+          AND ${CHAT_SUMMARY_MESSAGE}
           AND (? IS NULL OR msg_id <> ?)
-          AND ltrim(text) NOT LIKE '#%'
-          AND NOT (lower(trim(text)) = '/bt' OR lower(ltrim(text)) LIKE '/bt %')
-          AND NOT EXISTS (SELECT 1 FROM participation_decisions p WHERE p.source_row_id = m.id AND p.action = 'admin_command')
-          AND NOT EXISTS (SELECT 1 FROM retracted r WHERE r.msg_key = m.group_id || ':' || m.msg_id)
         ORDER BY created_at, id`,
     ).all(groupId, start, start + 86_400_000, excludeMessageId ?? null, excludeMessageId ?? null) as unknown as Array<{
       user_id: string; sender_card: string | null; sender_nickname: string | null; text: string; images_json: string; created_at: number;
@@ -1091,6 +1119,72 @@ export class V3StateRepository {
       return text ? [{ groupId, dayKey, userId: row.user_id, userName: row.sender_card?.trim() || row.sender_nickname?.trim() || row.user_id,
         text: text.slice(0, 300), timestamp: new Date(row.created_at).toISOString() }] : [];
     });
+  }
+
+  getChatRankingDays(groupId: string, days: number, now: Date): V3ChatRankingDays {
+    if (!isChatRankingDayCount(days)) throw new RangeError("Invalid chat ranking day count");
+    const requestedStart = beijingDayStart(now, -days);
+    const end = beijingDayStart(now);
+    const range = {
+      requestedStart: beijingDateKey(requestedStart),
+      endDay: beijingDateKey(beijingDayStart(now, -1)),
+    };
+    return this.withImmediateTransaction(() => {
+      const coverage = this.getChatRankingCoverage();
+      const firstFullDay = beijingDayStart(new Date(coverage.covered_after), 1);
+      const start = new Date(Math.max(requestedStart.getTime(), firstFullDay.getTime()));
+      if (start >= end) return { ...range, counts: [] };
+      const coveredStart = beijingDateKey(start);
+      const counts = this.sharedDb.db.prepare(
+        `WITH counts AS (
+          SELECT day_key, user_id, message_count, latest_at FROM chat_ranking_daily_counts
+          WHERE group_id = ? AND day_key BETWEEN ? AND ?
+          UNION ALL
+          SELECT ${BEIJING_MESSAGE_DAY} AS day_key, m.user_id, COUNT(*), MAX(m.created_at)
+          FROM messages m
+          WHERE m.group_id = ? AND m.created_at >= ? AND m.created_at < ? AND ${CHAT_SUMMARY_MESSAGE}
+          GROUP BY day_key, m.user_id
+        )
+        SELECT day_key, user_id, SUM(message_count) AS message_count, MAX(latest_at) AS latest_at
+        FROM counts GROUP BY day_key, user_id`,
+      ).all(groupId, coveredStart, range.endDay, groupId, start.getTime(), end.getTime()) as unknown as V3ChatRankingDayCount[];
+      return { ...range, coveredStart, counts };
+    });
+  }
+
+  private getChatRankingCoverage(): ChatRankingCoverage {
+    const db = this.sharedDb.db;
+    const coverage = db.prepare("SELECT covered_after, archived_through FROM chat_ranking_coverage WHERE id = 1")
+      .get() as unknown as ChatRankingCoverage;
+    const lastMaintenance = db.prepare(
+      "SELECT MAX(completed_at) AS completed_at FROM v3_maintenance_runs WHERE task_name IN ('v3-retention', 'v3-initial-retention')",
+    ).get() as { completed_at: number | null };
+    const lastPurgeCutoff = (lastMaintenance.completed_at ?? 0) - RAW_MESSAGE_RETENTION_MS;
+    // A rollback to a release that does not archive counts may have pruned raw input.
+    if (lastPurgeCutoff > coverage.archived_through) {
+      return { covered_after: Math.max(coverage.covered_after, lastPurgeCutoff), archived_through: lastPurgeCutoff };
+    }
+    return coverage;
+  }
+
+  private archiveExpiredChatRankingCounts(beforeMs: number): void {
+    const db = this.sharedDb.db;
+    const coverage = this.getChatRankingCoverage();
+    const oldest = beijingDayStart(new Date(beforeMs + RAW_MESSAGE_RETENTION_MS), -MAX_CHAT_RANKING_DAYS);
+    const firstFullDay = beijingDayStart(new Date(coverage.covered_after), 1);
+    db.prepare(
+      `INSERT INTO chat_ranking_daily_counts (group_id, day_key, user_id, message_count, latest_at)
+       SELECT m.group_id, ${BEIJING_MESSAGE_DAY} AS day_key, m.user_id, COUNT(*), MAX(m.created_at)
+       FROM messages m WHERE m.created_at >= ? AND m.created_at <= ? AND ${CHAT_SUMMARY_MESSAGE}
+       GROUP BY m.group_id, day_key, m.user_id
+       ON CONFLICT(group_id, day_key, user_id) DO UPDATE SET
+         message_count = chat_ranking_daily_counts.message_count + excluded.message_count,
+         latest_at = MAX(chat_ranking_daily_counts.latest_at, excluded.latest_at)`,
+    ).run(Math.max(oldest.getTime(), firstFullDay.getTime()), beforeMs);
+    db.prepare("DELETE FROM chat_ranking_daily_counts WHERE day_key < ?")
+      .run(beijingDateKey(new Date(Math.max(oldest.getTime(), firstFullDay.getTime()))));
+    db.prepare("UPDATE chat_ranking_coverage SET covered_after = ?, archived_through = ? WHERE id = 1")
+      .run(coverage.covered_after, Math.max(coverage.archived_through, beforeMs));
   }
 
   getDailyReportLastSent(groupId: string): string | undefined {
@@ -1253,6 +1347,7 @@ export class V3StateRepository {
 
   pruneRawMessageRetention(beforeMs: number): { messages: number; reportMessages: number; userTurns: number } {
     return this.withImmediateTransaction(() => {
+      this.archiveExpiredChatRankingCounts(beforeMs);
       const reportMessages = this.sharedDb.db
         .prepare("DELETE FROM v3_daily_report_messages WHERE occurred_at <= ?")
         .run(beforeMs).changes;

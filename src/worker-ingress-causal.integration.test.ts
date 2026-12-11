@@ -2423,9 +2423,13 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   });
   t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员甲" }]);
   const liveCalls: string[] = [];
+  const completeDays: Array<[number, string]> = [];
   f.bot.setChatRankingService({
     isRolloutEnabled: () => true, async cleanup() {},
-    async send(args) { liveCalls.push(args.period ?? ""); return { status: "queued" } as never; },
+    async send(args) {
+      if (args.days !== undefined) completeDays.push([args.days, args.userId]);
+      else liveCalls.push(args.period ?? "");
+    },
   });
   const reads: string[] = [];
   (f.bot as any).dailyReportService.getArchivedEveningRanking = async (group: GroupBotConfig, id: string) => {
@@ -2442,7 +2446,16 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   assert.equal(u.inputs.length, 0);
   assert.deepEqual(liveCalls, []);
   await u.run(f.add("想查最近21天的发言排名"));
-  assert.match(identityOutbox(f).at(-1)?.text ?? "", /历史榜可查/);
+  await u.run(f.add("查最近十四天的群友发言排行，看看我拿了几次前三"));
+  await u.run(f.add("#排行 近30天", "20002", { passive: true }));
+  await u.run(f.add("#发言榜 近1天", USER_ID, { passive: true }));
+  assert.deepEqual(completeDays, [[21, USER_ID], [14, USER_ID], [30, "20002"], [1, USER_ID]]);
+  await u.run(f.add("查最近31天群友聊天条数排名"));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /请选择 1 到 30 个完整日/);
+  await u.run(f.add("#排行 近0天", USER_ID, { passive: true }));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /请选择 1 到 30 个完整日/);
+  assert.equal(completeDays.length, 4);
+  assert.equal(u.inputs.length, 0);
   assert.deepEqual(liveCalls, []);
   await u.run(f.add("今天群聊排行榜"));
   assert.deepEqual(liveCalls, ["today"]);

@@ -176,7 +176,7 @@ import type {
   TokenCostControlSettings,
 } from "./types.js";
 import { hasInlineSummaryContent, isBareChatSummaryRequest, isQuotedContentSummaryRequest, parseChatSummaryRequest } from "./utils/chat-summary-request.js";
-import { asksForHistoricalChatRanking, naturalChatRankingPeriod, parseArchivedChatRankingRequest, parseChatRankingPeriod, type ArchivedChatRankingRequest, type ChatRankingPeriod } from "./utils/chat-ranking-request.js";
+import { asksForHistoricalChatRanking, isChatRankingDayCount, naturalChatRankingDays, naturalChatRankingPeriod, parseArchivedChatRankingRequest, parseChatRankingDays, parseChatRankingPeriod, type ArchivedChatRankingRequest, type ChatRankingPeriod } from "./utils/chat-ranking-request.js";
 import type { ChatRankingService } from "./services/chat-ranking-service.js";
 import { parseGroupMessage } from "./utils/message-parser.js";
 import { formatReplyMessages } from "./utils/reply-format.js";
@@ -249,8 +249,8 @@ const MSG_OPERATION_LOG_NO_PERMISSION = "你没有查看机器人操作日志的
 const MSG_SERVER_NO_PERMISSION = "你没有查看服务器状态的权限";
 const MSG_OPS_ALERT_NO_PERMISSION = "你没有管理运维告警的权限";
 const MSG_MEMBER_PROFILE_UNAVAILABLE = "当前没有可用于回答这位群友相关问题的已保存资料。";
-const MSG_HISTORICAL_RANKING_USAGE = "历史榜可查指定群友最近30天的傍晚日报上榜情况。实时榜可查今天、昨天或最近一小时。";
-type ChatRankingInput = { period?: ChatRankingPeriod; archive?: ArchivedChatRankingRequest; historicalUnsupported?: boolean };
+const MSG_HISTORICAL_RANKING_USAGE = "发言总榜可查近 1 到 30 天。也可查指定群友最近 30 天的傍晚日报上榜情况。";
+type ChatRankingInput = { period?: ChatRankingPeriod; days?: number; archive?: ArchivedChatRankingRequest; historicalUnsupported?: boolean };
 const MSG_QUOTED_MESSAGE_UNAVAILABLE = "这条引用我没读到，重新引用一下那条消息？";
 const MSG_UNAUTHORIZED_CYBER_REFUSAL = "这类入侵或破解行为不能帮。想学安全可以聊账号安全、防护方案，或在有授权的靶场里练习。";
 const MSG_REPLY_ENVELOPE_INVALID = "刚才那条没生成完整，别理它，重新问一句？";
@@ -1046,6 +1046,8 @@ export class BotApplication {
         const currentText = Array.isArray(event.message) ? structuredRequestText(event.message) : event.message;
         const archive = parseArchivedChatRankingRequest(currentText);
         if (archive) { await this.handleChatRanking(group, event, commands, { archive }); return; }
+        const days = naturalChatRankingDays(currentText);
+        if (days !== undefined) { await this.handleChatRanking(group, event, commands, { days }); return; }
         if (/前天|本周|这周|上周|本月|上个月/u.test(currentText) || asksForHistoricalChatRanking(currentText)) {
           await ask(MSG_HISTORICAL_RANKING_USAGE);
           return;
@@ -1879,11 +1881,13 @@ export class BotApplication {
 
   private chatRankingInput(event: NapcatGroupMessageEvent, commands: SystemCommandConfig[]): ChatRankingInput | undefined {
     const text = extractCommandText(event.message), command = matchRuntimeCommand(text, commands, "chat_ranking");
-    if (command) return { period: parseChatRankingPeriod(command.suffix), archive: parseArchivedChatRankingRequest(command.suffix) };
+    if (command) return { days: parseChatRankingDays(command.suffix), period: parseChatRankingPeriod(command.suffix), archive: parseArchivedChatRankingRequest(command.suffix) };
     if (isSystemCommandText(text, commands) || !this.assistanceFacts(event).hasAtBot) return undefined;
     const currentText = Array.isArray(event.message) ? structuredRequestText(event.message) : event.message;
     const archive = parseArchivedChatRankingRequest(currentText);
     if (archive) return { archive };
+    const days = naturalChatRankingDays(currentText);
+    if (days !== undefined) return { days };
     if (/(?:本群|群聊|发言|水群)(?:的)?(?:排行榜|排行版|排行|排名|榜单|榜)/u.test(currentText) &&
         asksForHistoricalChatRanking(currentText) && !/(?:画|绘制|生成|制作|海报)/u.test(currentText)) {
       return { historicalUnsupported: true };
@@ -1906,22 +1910,31 @@ export class BotApplication {
     if (policy && !await this.canUseRuntimeCommand(policy, group, event)) return true;
     if (!this.isCapabilityEnabled("daily_reports")) { await this.rejectCapability(group.groupId, "daily_reports"); return true; }
     if (input.historicalUnsupported) { await this.sendText(group.groupId, MSG_HISTORICAL_RANKING_USAGE); return true; }
-    if (!input.period && !input.archive) { await this.sendText(group.groupId, "可发送 #排行、#排行 昨天、#排行 最近一小时；也可 @我说“昨天群聊排行榜”。"); return true; }
+    const helpCommand = policy?.primary ?? "#排行";
+    const days = input.days;
+    if (days !== undefined && !isChatRankingDayCount(days)) {
+      await this.sendText(group.groupId, `请选择 1 到 30 个完整日，例如「${helpCommand} 近7天」。`);
+      return true;
+    }
+    if (!input.period && !input.archive && days === undefined) {
+      await this.sendText(group.groupId, `可发送「${helpCommand}」「${helpCommand} 昨天」「${helpCommand} 最近一小时」或「${helpCommand} 近7天」。`);
+      return true;
+    }
     const service = this.chatRankingService;
     if (!service || !service.isRolloutEnabled(group.groupId)) { await this.sendText(group.groupId, "本群暂未开启聊天排行。"); return true; }
     if (this.pendingChatRankings.has(group.groupId)) { await this.sendText(group.groupId, "本群排行榜正在整理，请稍等这次结果。"); return true; }
     this.pendingChatRankings.add(group.groupId);
     const now = new Date();
     try {
-      const members = input.period ? await this.safeListGroupMembers(group.groupId) : [];
+      const members = input.period || days !== undefined ? await this.safeListGroupMembers(group.groupId) : [];
       const current = await this.groupConfigService.getGroup(group.groupId);
       const currentPolicy = (await this.getRuntimeCommands()).find(command => command.id === "chat_ranking");
       if (current && current.enabled !== false && !this.isBlacklistedUser(current, String(event.user_id)) &&
           this.isCapabilityEnabled("daily_reports") && (!currentPolicy || await this.canUseRuntimeCommand(currentPolicy, current, event))) {
         if (input.archive) {
           await this.sendArchivedChatRanking(current, event, input.archive, now);
-        } else if (input.period) {
-          await service.send({ group: current, userId: String(event.user_id), sourceMessageId: String(event.message_id), members, now, period: input.period }, this.transport);
+        } else if (input.period || days !== undefined) {
+          await service.send({ group: current, userId: String(event.user_id), sourceMessageId: String(event.message_id), members, now, period: input.period, days }, this.transport);
         }
       }
     } catch (error) {
@@ -7391,7 +7404,12 @@ function buildHelpSections(command: CommandHelpFormatter, includeImageGeneration
     { commandId: "personal_status", title: "我的面板", aliases: ["我的", "面板"], lines: [command("personal_status"), "汇总本人在当前群的请求进度和待办提醒，不调用模型。"] },
     { commandId: "request_stop", title: "停止回复", aliases: ["停止回复"], lines: [command("request_stop"), "停止本人最近一条普通对话的后续回复；已经进入发送的消息仍可能送达。", "图片、音频和提醒使用各自入口管理。"] },
     { commandId: "chat_summary", title: "群聊总结", aliases: ["总结", "群聊总结", "实时总结"], lines: [command("chat_summary"), `${command("chat_summary")} 最近半小时 / 昨天 / 上午`, "真实 @机器人说“今天群里聊了什么”“看看群聊日报”“总结上午聊天”也可查看。", "按北京时间读取当前群已收录的记录，显示截至时刻、统计和话题；不会改变定时日报安排。"] },
-    { commandId: "chat_ranking", title: "发言榜", aliases: ["排行", "排行榜", "发言榜"], lines: [command("chat_ranking"), `${command("chat_ranking")} 昨天 / 最近一小时`, "真实 @机器人说“今天群聊排行榜”“昨天谁聊得最多”也可查看。", "先发送文字榜单，再发送发言榜、话题图和每小时活跃图；话题为最多 60 条均匀样本的本地分类，不消耗模型额度。"] },
+    { commandId: "chat_ranking", title: "发言榜", aliases: ["排行", "排行榜", "发言榜"], lines: [
+      command("chat_ranking"), `${command("chat_ranking")} 昨天 / 最近一小时 / 近7天`,
+      "真实 @机器人说“今天群聊排行榜”或“查最近14天群友发言排行”也可查看。",
+      "近 N 天可选 1 到 30 天，统计到昨天。回复包含发言总榜和本人每天拿前三的次数。",
+      "实时榜先发文字，再发发言榜、话题和每小时活跃图。话题使用最多 60 条本地样本，不消耗模型额度。",
+    ] },
     {commandId:"request_status",title:"请求进度",aliases:["进度","请求进度"],lines:[command("request_status"),"查看本人在本群的对话和图片请求；完成记录保留十分钟。","真实 @机器人问“做好了吗”也能查正在处理的请求，不会重新调用模型。"]},
     ...(experienceEnabled ? [{title:"表情",aliases:["表情","表情包","meme"],lines:["#表情 分类 / #表情 开心 / #表情 换一张","支持中文分类和英文原名；主动索图每人十秒、每群五秒一次。","自动配图仍按既有概率和群冷却执行；只有超级管理员可用 #表情 收藏 <分类> 收图。"]}] : []),
     { commandId:"personal_reminder",title:"个人提醒",aliases:["个人提醒","一次性提醒","提醒"],lines:[`${command("personal_reminder")} 10分钟后 喝水`,`${command("personal_reminder")} 明天9点 开会`,`${command("personal_reminder")} 列表 / 取消 <编号>`,"北京时间，全天可用；只管理本人在本群的提醒，每人五条、每群五十条。"] },

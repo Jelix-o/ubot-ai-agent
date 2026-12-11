@@ -76,6 +76,74 @@ test("ranking source filters duplicate, bot, command, recalled and foreign-group
   assert.equal(f.repo.listDocuments<{ sourceMessageId: string; snapshot: { totalMessages: number } }>(CHAT_RANKING_DOCUMENT).find(d => d.value.sourceMessageId === "next-query")!.value.snapshot.totalMessages, 3);
 });
 
+test("complete-day ranking combines archived and retained counts and gives the caller's daily podium", async t => {
+  const f = await fixture(t);
+  const now = new Date("2026-12-02T10:00:00+08:00");
+  t.mock.method(Date, "now", () => now.getTime());
+  const earliest = Date.parse("2026-11-23T11:00:00+08:00");
+  f.db.db.prepare("UPDATE chat_ranking_coverage SET covered_after = ?, archived_through = ?")
+    .run(earliest, earliest);
+  const add = (day: string, userId: string, count: number, minute = 0, props: Record<string, unknown> = {}) => {
+    for (let i = 0; i < count; i++) {
+      const createdAt = Date.parse(day + "T00:00:00+08:00") + (minute + i) * 60_000;
+      f.insert([day, userId, minute, i].join("-"), "发言内容", { userId, createdAt, ...props });
+    }
+  };
+  add("2026-11-23", "20001", 12);
+  add("2026-11-24", "20001", 3);
+  add("2026-11-24", "20002", 1);
+  add("2026-11-25", "20001", 2);
+  add("2026-11-25", "20001", 1, 14 * 60, { text: "", imagesJson: '[{"url":"https://example.test/photo"}]' });
+  add("2026-11-25", "20002", 3, 20 * 60);
+  add("2026-11-25", "20001", 1, 60, { text: "#排行 近2天" });
+  add("2026-11-25", "20001", 1, 65, { text: "撤回" });
+  f.db.markRetracted("10001", "2026-11-25-20001-65-0", now.getTime());
+  add("2026-11-25", "20001", 1, 66, { text: "", imagesJson: "malformed" });
+  add("2026-11-25", "20001", 1, 67, { groupId: "10002" });
+  add("2026-11-30", "20001", 1);
+  add("2026-11-30", "20002", 2);
+  add("2026-11-30", "20003", 3, 12, { processable: false, dropReason: "rate_limited" });
+  add("2026-12-01", "20002", 2);
+  add("2026-12-02", "20001", 9);
+  f.insert("range-query", "#排行 近30天");
+  f.insert("zero-query", "#排行 近1天");
+
+  const before = f.repo.getChatRankingDays("10001", 30, now);
+  const cutoff = now.getTime() - 7 * 86_400_000;
+  f.repo.pruneRawMessageRetention(cutoff);
+  assert.deepEqual(f.repo.getChatRankingDays("10001", 30, now), before);
+  f.repo.pruneRawMessageRetention(cutoff);
+  assert.deepEqual(f.repo.getChatRankingDays("10001", 30, now), before);
+  const archived = f.db.db.prepare("SELECT day_key, message_count FROM chat_ranking_daily_counts WHERE group_id='10001' AND user_id='20001' ORDER BY day_key").all();
+  assert.deepEqual(archived.map(row => [row.day_key, row.message_count]), [["2026-11-24", 3], ["2026-11-25", 2]]);
+
+  const service = new ChatRankingService(f.store, f.root, f.repo, async () => assert.fail("daily range should send only text"));
+  const input = { ...f.input, sourceMessageId: "range-query", days: 30, now, members: [
+    { user_id: 20001, nickname: "同名成员" }, { user_id: 20002, nickname: "同名成员" },
+  ] };
+  await service.send(input, f.transport);
+  await service.send(input, f.transport);
+  const rows = f.db.claimOutbox(10, now.getTime());
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.kind, "chat_ranking_text");
+  const text = service.textFor(rows[0]!, now.getTime());
+  assert.match(text, /请求范围 2026-11-02 至 2026-12-01/);
+  assert.match(text, /实际统计 2026-11-24 至 2026-12-01/);
+  assert.match(text, /1\. 同名成员（20002） 8 条/);
+  assert.match(text, /你共发言 7 条，总排名第 2/);
+  assert.match(text, /第一 1 次，第二 1 次，第三 1 次/);
+  f.db.ackOutboxDelivery(rows[0]!.id, "range-receipt", now.getTime());
+
+  await service.send({ ...input, sourceMessageId: "zero-query", days: 1 }, f.transport);
+  const zero = f.db.claimOutbox(10, now.getTime())[0]!;
+  assert.match(service.textFor(zero, now.getTime()), /发言 0 条，暂无名次[\s\S]*第一 0 次，第二 0 次，第三 0 次/);
+  const afterLegacyPurge = cutoff + 86_400_000;
+  f.repo.recordMaintenanceRun("v3-retention", {}, afterLegacyPurge + 7 * 86_400_000);
+  assert.equal(f.repo.getChatRankingDays("10001", 30, now).coveredStart, "2026-11-27");
+  f.repo.pruneRawMessageRetention(afterLegacyPurge);
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS count FROM chat_ranking_daily_counts").get()!.count, 0);
+});
+
 test("render failure retains text and explains image failure without leaving a blocked image row", async t => {
   const f = await fixture(t);
   const service = new ChatRankingService(f.store, f.root, f.repo, async () => { throw new Error("font missing"); });

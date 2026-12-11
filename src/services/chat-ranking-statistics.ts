@@ -2,6 +2,7 @@ import type { GroupBotConfig, NapcatGroupMember } from "../types.js";
 import { beijingClock, beijingDateKey } from "../utils/beijing-calendar.js";
 import { normalizeDailyReportTopUserCount } from "../utils/daily-report-config.js";
 import type { DailyReportMessageRecord } from "./daily-report-store.js";
+import type { V3ChatRankingDayCount, V3ChatRankingDays } from "./v3-state-repository.js";
 import { chatRankingRange, type ChatRankingPeriod } from "../utils/chat-ranking-request.js";
 
 export interface ChatRankingEntry {
@@ -119,4 +120,73 @@ export function chatRankingText(snapshot: ChatRankingSnapshot): string {
     }) : ["该时段暂无可统计的聊天记录"]),
     snapshot.self.rank ? `你${label}发言 ${snapshot.self.messageCount} 条，排名第 ${snapshot.self.rank}。` : "你在该时段暂无已收录发言（本次查询不计入）。",
   ].join("\n");
+}
+
+function compareMessageCounts(a: V3ChatRankingDayCount, b: V3ChatRankingDayCount): number {
+  return b.message_count - a.message_count || b.latest_at - a.latest_at || a.user_id.localeCompare(b.user_id, "en");
+}
+
+export function chatRankingDaysText(args: {
+  group: GroupBotConfig;
+  userId: string;
+  days: number;
+  range: V3ChatRankingDays;
+  members?: readonly NapcatGroupMember[];
+}): string {
+  const { group, userId, days, range, members } = args;
+  const lines = [
+    `【本群近${days}天发言总榜】`,
+    `请求范围 ${range.requestedStart} 至 ${range.endDay}（北京时间）`,
+  ];
+  if (!range.coveredStart) return [...lines, "这段时间暂无可统计的完整日记录。"].join("\n");
+  if (range.coveredStart !== range.requestedStart) {
+    lines.push(`实际统计 ${range.coveredStart} 至 ${range.endDay}（更早的完整日记录不足）`);
+  }
+
+  const names = new Map<string, string>();
+  for (const member of members ?? []) {
+    const name = member.nickname?.trim() || member.card?.trim();
+    if (name) names.set(String(member.user_id), name);
+  }
+  for (const identity of group.manualIdentities ?? []) {
+    const name = identity.names[0]?.trim();
+    if (name) for (const id of identity.userIds) names.set(id, name);
+  }
+  const daily = new Map<string, V3ChatRankingDayCount[]>();
+  const totals = new Map<string, V3ChatRankingDayCount>();
+  let messageCount = 0;
+  for (const row of range.counts) {
+    const day = daily.get(row.day_key) ?? [];
+    day.push(row);
+    daily.set(row.day_key, day);
+    const total = totals.get(row.user_id);
+    if (total) {
+      total.message_count += row.message_count;
+      total.latest_at = Math.max(total.latest_at, row.latest_at);
+    } else {
+      totals.set(row.user_id, { ...row });
+    }
+    messageCount += row.message_count;
+  }
+  const podium = [0, 0, 0];
+  for (const day of daily.values()) {
+    day.sort(compareMessageCounts).slice(0, 3).forEach((row, index) => {
+      if (row.user_id === userId) podium[index] = podium[index]! + 1;
+    });
+  }
+  const ranked = [...totals.values()].sort(compareMessageCounts);
+  const topCount = normalizeDailyReportTopUserCount(group.dailyReportTopUserCount);
+  lines.push(`本群发言 ${messageCount} 条，${ranked.length} 人参与`);
+  if (ranked.length) {
+    lines.push(`发言 TOP${topCount}`);
+    ranked.slice(0, topCount).forEach((row, index) => {
+      const name = names.get(row.user_id)?.replace(/[\r\n]+/gu, " ");
+      const label = name && name !== row.user_id ? `${name}（${row.user_id}）` : row.user_id;
+      lines.push(`${index + 1}. ${label} ${row.message_count} 条`);
+    });
+  }
+  const selfIndex = ranked.findIndex(row => row.user_id === userId);
+  lines.push(selfIndex >= 0 ? `你共发言 ${ranked[selfIndex]!.message_count} 条，总排名第 ${selfIndex + 1}。` : "你在统计范围内发言 0 条，暂无名次。");
+  lines.push(`你的每日前三　第一 ${podium[0]} 次，第二 ${podium[1]} 次，第三 ${podium[2]} 次。`);
+  return lines.join("\n");
 }

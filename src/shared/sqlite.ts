@@ -1519,6 +1519,26 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       }
     },
   },
+  {
+    version: 37,
+    name: "archive-daily-chat-ranking-counts",
+    apply: db => {
+      db.exec(
+        "CREATE TABLE IF NOT EXISTS chat_ranking_daily_counts (" +
+        "group_id TEXT NOT NULL, day_key TEXT NOT NULL, user_id TEXT NOT NULL, " +
+        "message_count INTEGER NOT NULL CHECK(message_count > 0), latest_at INTEGER NOT NULL, " +
+        "PRIMARY KEY (group_id, day_key, user_id));" +
+        "CREATE INDEX IF NOT EXISTS idx_chat_ranking_daily_day ON chat_ranking_daily_counts(day_key);" +
+        "CREATE TABLE IF NOT EXISTS chat_ranking_coverage (" +
+        "id INTEGER PRIMARY KEY CHECK(id = 1), covered_after INTEGER NOT NULL, archived_through INTEGER NOT NULL);",
+      );
+      const existingCutover = db.prepare("SELECT 1 FROM v3_state_meta WHERE meta_key = 'state_cutover'").get();
+      const now = Date.now();
+      const retainedAfter = existingCutover ? now - 7 * 86_400_000 : now;
+      db.prepare("INSERT OR IGNORE INTO chat_ranking_coverage (id, covered_after, archived_through) VALUES (1, ?, ?)")
+        .run(retainedAfter, now - 7 * 86_400_000);
+    },
+  },
 ];
 
 const MAX_OUTBOX_DELIVERY_ATTEMPTS = 3;
