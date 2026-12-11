@@ -3,7 +3,7 @@ import { beijingClock, beijingDateKey } from "../utils/beijing-calendar.js";
 import { normalizeDailyReportTopUserCount } from "../utils/daily-report-config.js";
 import type { DailyReportMessageRecord } from "./daily-report-store.js";
 import type { V3ChatRankingDayCount, V3ChatRankingDays } from "./v3-state-repository.js";
-import { chatRankingRange, type ChatRankingPeriod } from "../utils/chat-ranking-request.js";
+import { chatRankingRange, MAX_CHAT_RANKING_DAYS, type ChatRankingPeriod, type ChatRankingTotalScope } from "../utils/chat-ranking-request.js";
 
 export interface ChatRankingEntry {
   rank: number;
@@ -131,17 +131,24 @@ export function chatRankingDaysText(args: {
   userId: string;
   days: number;
   range: V3ChatRankingDays;
+  scope?: ChatRankingTotalScope;
   members?: readonly NapcatGroupMember[];
 }): string {
-  const { group, userId, days, range, members } = args;
+  const { group, userId, days, range, scope, members } = args;
+  const title = scope === "all" ? "可查" : `近${days}天`;
   const lines = [
-    `【本群近${days}天发言总榜】`,
-    `请求范围 ${range.requestedStart} 至 ${range.endDay}（北京时间）`,
+    `【本群${title}发言总榜】`,
   ];
-  if (!range.coveredStart) return [...lines, "这段时间暂无可统计的完整日记录。"].join("\n");
-  if (range.coveredStart !== range.requestedStart) {
-    lines.push(`实际统计 ${range.coveredStart} 至 ${range.endDay}（更早的完整日记录不足）`);
+  if (scope === "capped") lines.push(`你请求的范围超过 ${MAX_CHAT_RANKING_DAYS} 个完整日，已按留存上限查询。`);
+  if (scope) {
+    if (range.coveredStart) lines.push(`实际统计 ${range.coveredStart} 至 ${range.endDay}（北京时间，统计到昨天）`);
+  } else {
+    lines.push(`请求范围 ${range.requestedStart} 至 ${range.endDay}（北京时间）`);
+    if (range.coveredStart && range.coveredStart !== range.requestedStart) {
+      lines.push(`实际统计 ${range.coveredStart} 至 ${range.endDay}（更早的完整日记录不足）`);
+    }
   }
+  if (!range.coveredStart) return [...lines, "这段时间暂无可统计的完整日记录。"].join("\n");
 
   const names = new Map<string, string>();
   for (const member of members ?? []) {

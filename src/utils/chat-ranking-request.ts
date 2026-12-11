@@ -1,6 +1,7 @@
 import { beijingDayStart } from "./beijing-calendar.js";
 
 export type ChatRankingPeriod = "today" | "yesterday" | "recent_hour";
+export type ChatRankingTotalScope = "all" | "capped";
 export const MAX_CHAT_RANKING_DAYS = 30;
 
 export function isChatRankingDayCount(days: number): boolean {
@@ -8,32 +9,78 @@ export function isChatRankingDayCount(days: number): boolean {
 }
 
 const DAY_COUNT = "([+-]?\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千万]+)";
+const RELATIVE_RANGE = DAY_COUNT + "\\s*(天|个?月|年)";
+const ALL_DATES = /(?:有史以来|所有日期|全部日期|全部可查|所有可查|可查的全部|从开始记录到现在|有记录以来)/u;
+const RANKING_SUBJECT = /(?:发言|聊天|群聊|水群|消息)/u;
+const RANKING_ACTION = /(?:排行榜|排行|排名|榜单|总榜|发言统计|发言(?:条数|数量|次数)|谁.{0,8}(?:发言|说话|聊天|聊得)最多)/u;
+const UNRELATED_RANKING = /(?:绘制|画(?:个|一张)|(?:生成|制作).{0,12}(?:海报|图片)|海报|企业|股票|股市|段位)/u;
+
+export type ChatRankingQuery =
+  | { kind: "live"; period: ChatRankingPeriod }
+  | { kind: "total"; days: number; scope?: ChatRankingTotalScope }
+  | { kind: "archive"; request: ArchivedChatRankingRequest }
+  | { kind: "correction" }
+  | { kind: "usage" };
 
 function readRankingDays(value: string): number {
   if (/^[+-]?\d/u.test(value)) return value.includes(".") ? NaN : Number(value);
   const digits = "零一二三四五六七八九";
   const normalized = value.replace("两", "二").replace("〇", "零");
   if (/^[零一二三四五六七八九]$/u.test(normalized)) return digits.indexOf(normalized);
+  if (/^[一二三四五六七八九][百千万](?:[零一二三四五六七八九十百千]+)?$/u.test(normalized)) {
+    return MAX_CHAT_RANKING_DAYS + 1;
+  }
   const tens = /^([二三四五六七八九]?)十([一二三四五六七八九]?)$/u.exec(normalized);
   return tens ? (tens[1] ? digits.indexOf(tens[1]) : 1) * 10 + (tens[2] ? digits.indexOf(tens[2]) : 0) : NaN;
 }
 
 export function parseChatRankingDays(text: string): number | undefined {
-  const match = new RegExp("^(?:最近|过去|近)?\\s*" + DAY_COUNT + "\\s*天$", "u").exec(text.normalize("NFKC").trim());
-  return match ? readRankingDays(match[1]!) : undefined;
+  const match = new RegExp("^(?:最近|过去|近)?\\s*" + RELATIVE_RANGE + "$", "u").exec(text.normalize("NFKC").trim());
+  return match ? rankingDurationDays(match) : undefined;
 }
 
-export function naturalChatRankingDays(text: string): number | undefined {
-  const clean = text.normalize("NFKC").trim().replace(/[？?。！!吧呢呀]+$/u, "");
+function naturalChatRankingDays(text: string): number | undefined {
   const match = new RegExp(
     "^(?:(?:请|想|帮我|麻烦|给我|你)\\s*)*(?:(?:查(?:看|一下)?|看(?:看|一下)?|统计(?:一下)?|调取|给)\\s*)?" +
-    "(?:最近|过去|近)\\s*" + DAY_COUNT + "\\s*天\\s*(?:的)?\\s*" +
-    "(?:(?:本群|群友|群里|群内)\\s*(?:的)?\\s*)?(?:发言|聊天|消息|水群)(?:条数|数量|次数)?" +
-    "(?:排行榜|排行|排名|榜单|榜)(?:记录)?(?:[,，、。；;\\s]+(?:并|再)?(?:帮我)?(?:看看|看一下|看下|统计一下|统计|算算|查一下)?\\s*" +
+    "(?:最近|过去|近)\\s*" + RELATIVE_RANGE + "\\s*(?:的)?\\s*" +
+    "(?:(?:本群|群友|群里|群内)\\s*(?:的)?\\s*)?(?:发言|群聊|聊天|消息|水群)(?:记录)?(?:条数|数量|次数)?\\s*" +
+    "(?:排行榜|排行|排名|榜单|总榜|榜|统计)(?:记录)?(?:[,，、。；;\\s]+(?:并|再)?(?:帮我)?(?:看看|看一下|看下|统计一下|统计|算算|查一下)?\\s*" +
     "(?:我|本人)(?:拿了|拿过|排过|的)?(?:几次|多少次)?(?:前三(?:名)?|第一(?:名)?|第二(?:名)?|第三(?:名)?)(?:[、和及与\\s]*(?:第一|第二|第三)(?:名)?)*(?:各)?(?:拿了|拿过|排过)?(?:几次|多少次|次数)?)?$",
     "u",
-  ).exec(clean);
-  return match ? readRankingDays(match[1]!) : undefined;
+  ).exec(text);
+  return match ? rankingDurationDays(match) : undefined;
+}
+
+function rankingDurationDays(match: RegExpExecArray): number {
+  const count = readRankingDays(match[1]!);
+  if (match[2] === "年") return count * 365;
+  if (match[2]?.endsWith("月")) return count * 30;
+  return count;
+}
+
+function totalQuery(days: number): ChatRankingQuery {
+  return days > MAX_CHAT_RANKING_DAYS
+    ? { kind: "total", days: MAX_CHAT_RANKING_DAYS, scope: "capped" }
+    : { kind: "total", days };
+}
+
+export function parseChatRankingQuery(text: string, command = false): ChatRankingQuery | undefined {
+  const clean = text.normalize("NFKC").trim().replace(/[？?。！!吧呢呀]+$/u, "");
+  if (UNRELATED_RANKING.test(clean)) return command ? { kind: "usage" } : undefined;
+  const archive = parseArchivedChatRankingRequest(clean);
+  if (archive) return { kind: "archive", request: archive };
+  const ranking = RANKING_SUBJECT.test(clean) && RANKING_ACTION.test(clean);
+  if ((command && /^(?:总榜|所有日期|历史|有史以来)$/u.test(clean)) || /^(?:全群|本群)?可查发言总榜$/u.test(clean) ||
+      (ranking && ALL_DATES.test(clean))) return { kind: "total", days: MAX_CHAT_RANKING_DAYS, scope: "all" };
+  if (/^(?:(?:我说的是|我的意思是|我是说|要|改成|改为)\s*[,，]?\s*)?(?:把\s*)?(?:所有|全部)日期\s*(?:一起|合并|合在一起)\s*(?:统计|排行|算)$/u.test(clean)) {
+    return { kind: "correction" };
+  }
+  const days = (command ? parseChatRankingDays(clean) : undefined) ?? naturalChatRankingDays(clean);
+  if (days !== undefined) return totalQuery(days);
+  const period = command ? parseChatRankingPeriod(clean) : naturalChatRankingPeriod(clean);
+  if (period) return { kind: "live", period };
+  if (command || (ranking && asksForHistoricalChatRanking(clean))) return { kind: "usage" };
+  return undefined;
 }
 
 export function parseChatRankingPeriod(text: string): ChatRankingPeriod | undefined {
@@ -74,5 +121,5 @@ export function parseArchivedChatRankingRequest(text: string): ArchivedChatRanki
 }
 
 export function asksForHistoricalChatRanking(text: string): boolean {
-  return /(?:每天|每日|历史|(?:\d+|[一二两三四五六七八九十]+)\s*[天周])/u.test(text);
+  return ALL_DATES.test(text) || /(?:每天|每日|历史|(?:\d+|[一二两三四五六七八九十]+)\s*(?:[天周岁年]|个?月))/u.test(text);
 }

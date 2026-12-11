@@ -6,7 +6,7 @@ import { logWarn } from "../logger.js";
 import type { OutboxRow } from "../shared/sqlite.js";
 import type { GroupBotConfig, NapcatGroupMember } from "../types.js";
 import { beijingDateKey } from "../utils/beijing-calendar.js";
-import { chatRankingRange, isChatRankingDayCount, type ChatRankingPeriod } from "../utils/chat-ranking-request.js";
+import { chatRankingRange, isChatRankingDayCount, type ChatRankingPeriod, type ChatRankingTotalScope } from "../utils/chat-ranking-request.js";
 import { normalizeCommandPermission, permissionAtLeast } from "./command-permissions.js";
 import { V3CapabilityPolicyService } from "./capability-policy-service.js";
 import type { DailyReportStore } from "./daily-report-store.js";
@@ -18,6 +18,7 @@ import type { V3StateRepository } from "./v3-state-repository.js";
 export const CHAT_RANKING_DOCUMENT = "chat-ranking";
 export const CHAT_RANKING_TTL_MS = 10 * 60_000;
 const RETENTION_MS = 24 * 60 * 60_000;
+const RANKING_FOLLOW_UP_MS = 120_000;
 const MAX_BYTES = 10 * 1024 * 1024;
 const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 type RankingDocument = {
@@ -38,6 +39,7 @@ export interface ChatRankingInput {
   now?: Date;
   period?: ChatRankingPeriod;
   days?: number;
+  scope?: ChatRankingTotalScope;
 }
 
 export class ChatRankingService {
@@ -51,6 +53,43 @@ export class ChatRankingService {
   isRolloutEnabled(groupId: string): boolean {
     const rollout = this.repo?.getDocument<{ allowedGroupIds: string[] } | null>("chat-ranking-rollout", "default", null);
     return !rollout || Array.isArray(rollout.allowedGroupIds) && rollout.allowedGroupIds.includes(groupId);
+  }
+
+  hasRecentDeliveredRanking(request: Pick<RankingDocument, "groupId" | "userId" | "sourceMessageId">, replyId?: string): boolean {
+    const db = this.repo?.sharedDb.db;
+    if (!db) return false;
+    return Boolean(db.prepare(
+      `SELECT 1
+       FROM messages current
+       JOIN v3_state_documents d ON d.document_type = 'chat-ranking'
+         AND d.updated_at >= current.created_at - ?
+         AND json_extract(d.document_json, '$.groupId') = current.group_id
+         AND json_extract(d.document_json, '$.userId') = current.user_id
+       JOIN messages previous ON previous.group_id = current.group_id
+         AND previous.user_id = current.user_id
+         AND previous.msg_id = json_extract(d.document_json, '$.sourceMessageId')
+         AND previous.id < current.id
+       JOIN outbox o ON o.group_id = current.group_id AND o.status = 'sent'
+         AND o.sent_at BETWEEN current.created_at - ? AND current.created_at
+         AND (o.id = json_extract(d.document_json, '$.textOutboxId')
+           OR (? IS NOT NULL AND o.id = json_extract(d.document_json, '$.imageOutboxId')))
+       WHERE current.group_id = ? AND current.user_id = ? AND current.msg_id = ?
+         AND o.platform_message_id IS NOT NULL AND (? IS NULL OR o.platform_message_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM retracted r WHERE r.msg_key IN (
+           current.group_id || ':' || current.msg_id, previous.group_id || ':' || previous.msg_id, o.group_id || ':' || o.platform_message_id
+         ))
+         AND (? IS NOT NULL OR NOT EXISTS (
+           SELECT 1 FROM messages newer
+           WHERE newer.group_id = current.group_id AND newer.user_id = current.user_id
+             AND newer.created_at BETWEEN previous.created_at AND current.created_at
+             AND newer.id > previous.id AND newer.id < current.id
+             AND (newer.has_at_bot = 1 OR EXISTS (
+               SELECT 1 FROM bot_messages b WHERE b.group_id = newer.group_id AND b.msg_id = newer.reply_to
+             ))
+         ))
+       LIMIT 1`,
+    ).get(RANKING_FOLLOW_UP_MS, RANKING_FOLLOW_UP_MS, replyId ?? null,
+      request.groupId, request.userId, request.sourceMessageId, replyId ?? null, replyId ?? null, replyId ?? null));
   }
 
   private allowed(doc: Pick<RankingDocument, "groupId" | "userId" | "sourceMessageId">): boolean {

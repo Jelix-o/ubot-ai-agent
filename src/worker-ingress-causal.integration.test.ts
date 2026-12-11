@@ -25,6 +25,9 @@ import { ConversationContextRepository } from "./services/conversation-context-r
 import { ConversationContextRouter } from "./services/conversation-context-router.js";
 import { RecentGroupEvidenceService } from "./services/recent-group-evidence-service.js";
 import { V3StateRepository } from "./services/v3-state-repository.js";
+import { ChatRankingService } from "./services/chat-ranking-service.js";
+import { DailyReportStore } from "./services/daily-report-store.js";
+import { SystemSettingsStore } from "./services/system-settings-store.js";
 import { REQUIRED_V3_RUNTIME_CAPABILITIES } from "./services/v3-runtime-state.js";
 import { openSharedDb, type SharedDb } from "./shared/sqlite.js";
 import { readMetricsSummary } from "./shared/metrics.js";
@@ -1613,6 +1616,7 @@ function createBot(
     ...options.groupConfigOverrides,
   };
   const groupConfigService = {
+    async isSuperAdmin() { return false; },
     async getGroup(groupId: string): Promise<GroupBotConfig | undefined> {
       return groupId === GROUP_ID
         ? {
@@ -2511,14 +2515,68 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   await u.run(f.add("#发言榜 近1天", USER_ID, { passive: true }));
   assert.deepEqual(completeDays, [[21, USER_ID], [14, USER_ID], [30, "20002"], [1, USER_ID]]);
   await u.run(f.add("查最近31天群友聊天条数排名"));
-  assert.match(identityOutbox(f).at(-1)?.text ?? "", /请选择 1 到 30 个完整日/);
+  assert.deepEqual(completeDays.at(-1), [30, USER_ID]);
   await u.run(f.add("#排行 近0天", USER_ID, { passive: true }));
   assert.match(identityOutbox(f).at(-1)?.text ?? "", /请选择 1 到 30 个完整日/);
-  assert.equal(completeDays.length, 4);
+  assert.equal(completeDays.length, 5);
   assert.equal(u.inputs.length, 0);
   assert.deepEqual(liveCalls, []);
   await u.run(f.add("今天群聊排行榜"));
   assert.deepEqual(liveCalls, ["today"]);
+});
+
+test("unified replay: historical phrasing and same-member corrections avoid today's ranking", async t => {
+  const f = conversationReplay(t);
+  const repo = new V3StateRepository(f.db, { stateEncryptionKey: TEST_STATE_KEY });
+  repo.saveGroup(groupConfig);
+  repo.saveCapabilityPolicy({ version: 1, updatedAt: new Date().toISOString(), enabledCapabilities: ["daily_reports"] });
+  const settings = new SystemSettingsStore(path.join(f.dataDir, "ranking-test-settings.json"));
+  const commands = (await settings.getInternal()).commands;
+  t.mock.method(f.bot as unknown as { getRuntimeCommands(): Promise<typeof commands> },
+    "getRuntimeCommands", async () => commands);
+  f.db.db.prepare("UPDATE chat_ranking_coverage SET covered_after=?")
+    .run(Date.now() - 7 * 86_400_000);
+  const service = new ChatRankingService(new DailyReportStore("", repo), path.join(f.dataDir, "rankings"), repo,
+    async () => Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6B9sAAAAASUVORK5CYII=", "base64"));
+  f.bot.setChatRankingService(service);
+  const u = unifiedReplay(t, f, () => ({ action: "chat_ranking", period: "today", missingFields: ["period"] }));
+  const lastRanking = () => f.db.db.prepare("SELECT * FROM outbox WHERE kind = 'chat_ranking_text' ORDER BY id DESC LIMIT 1").get() as any;
+  const rowCount = () => identityOutbox(f).length;
+
+  const first = f.add("全群你的可查聊天记录有史以来，发言给我做个排行榜，我看谁说得最多");
+  await u.run(first);
+  const receipt = "receipt-" + lastRanking().id;
+  assert.match(service.textFor(lastRanking()), /本群可查发言总榜[\s\S]*实际统计/);
+  assert.equal(rowCount(), 1);
+  f.ack();
+  await u.run(f.add("我说的是所有日期一起统计"));
+  assert.match(service.textFor(lastRanking()), /本群可查发言总榜/);
+  assert.equal(rowCount(), 2);
+
+  const next = f.add("近三十天聊天记录排行榜", "20002");
+  await u.run(next);
+  assert.match(service.textFor(lastRanking()), /本群近30天发言总榜/);
+  await u.run(f.add("近一年发言统计"));
+  assert.match(service.textFor(lastRanking()), /范围超过 30 个完整日[\s\S]*实际统计/);
+  await u.run(f.add("最近一个月的发言排行榜", "20003", { replyToMessageId: receipt }));
+  assert.match(service.textFor(lastRanking()), /本群近30天发言总榜/);
+  await u.run(f.add("#排行 近60天", USER_ID, { passive: true }));
+  assert.match(service.textFor(lastRanking()), /范围超过 30 个完整日/);
+  assert.equal(rowCount(), 6);
+  assert.equal(u.inputs.length, 0);
+
+  await u.run(f.add("我说的是所有日期一起统计", "20002", { replyToMessageId: receipt }));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /请直接问.*可查发言总榜/);
+  await u.run(f.add("我说的是所有日期一起统计", USER_ID, { replyToMessageId: receipt, elapsed: 120_001 }));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /请直接问.*可查发言总榜/);
+
+  await u.run(f.add("帮我把之前那些都排一排"));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /可以问.*最近一个月/);
+  assert.equal(u.inputs.length, 1);
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE kind='chat_ranking_image'").get()?.count, 0);
+  await u.run(f.add("今天发言排行"));
+  assert.match(service.textFor(lastRanking()), /本群今日发言榜/);
+  assert.equal(f.db.db.prepare("SELECT COUNT(*) AS count FROM outbox WHERE kind='chat_ranking_image'").get()?.count, 1);
 });
 
 test("unified replay: picture critiques reach vision and a reply to the critique stays ordinary chat", async t => {

@@ -176,7 +176,7 @@ import type {
   TokenCostControlSettings,
 } from "./types.js";
 import { hasInlineSummaryContent, isBareChatSummaryRequest, isQuotedContentSummaryRequest, parseChatSummaryRequest } from "./utils/chat-summary-request.js";
-import { asksForHistoricalChatRanking, isChatRankingDayCount, naturalChatRankingDays, naturalChatRankingPeriod, parseArchivedChatRankingRequest, parseChatRankingDays, parseChatRankingPeriod, type ArchivedChatRankingRequest, type ChatRankingPeriod } from "./utils/chat-ranking-request.js";
+import { isChatRankingDayCount, MAX_CHAT_RANKING_DAYS, parseChatRankingQuery, type ArchivedChatRankingRequest, type ChatRankingQuery } from "./utils/chat-ranking-request.js";
 import type { ChatRankingService } from "./services/chat-ranking-service.js";
 import { parseGroupMessage } from "./utils/message-parser.js";
 import { formatReplyMessages } from "./utils/reply-format.js";
@@ -249,8 +249,7 @@ const MSG_OPERATION_LOG_NO_PERMISSION = "你没有查看机器人操作日志的
 const MSG_SERVER_NO_PERMISSION = "你没有查看服务器状态的权限";
 const MSG_OPS_ALERT_NO_PERMISSION = "你没有管理运维告警的权限";
 const MSG_MEMBER_PROFILE_UNAVAILABLE = "当前没有可用于回答这位群友相关问题的已保存资料。";
-const MSG_HISTORICAL_RANKING_USAGE = "发言总榜可查近 1 到 30 天。也可查指定群友最近 30 天的傍晚日报上榜情况。";
-type ChatRankingInput = { period?: ChatRankingPeriod; days?: number; archive?: ArchivedChatRankingRequest; historicalUnsupported?: boolean };
+const MSG_CHAT_RANKING_USAGE = "可以问「今天发言排行」「最近一个月的发言排行榜」或「全群可查发言总榜」。";
 const MSG_QUOTED_MESSAGE_UNAVAILABLE = "这条引用我没读到，重新引用一下那条消息？";
 const MSG_UNAUTHORIZED_CYBER_REFUSAL = "这类入侵或破解行为不能帮。想学安全可以聊账号安全、防护方案，或在有授权的靶场里练习。";
 const MSG_REPLY_ENVELOPE_INVALID = "刚才那条没生成完整，别理它，重新问一句？";
@@ -581,8 +580,8 @@ export class BotApplication {
     }
   }
 
-  private chatRankingService?: Pick<ChatRankingService, "send" | "cleanup" | "isRolloutEnabled">;
-  setChatRankingService(service: Pick<ChatRankingService, "send" | "cleanup" | "isRolloutEnabled">): void { this.chatRankingService = service; }
+  private chatRankingService?: Pick<ChatRankingService, "send" | "cleanup" | "isRolloutEnabled"> & Partial<Pick<ChatRankingService, "hasRecentDeliveredRanking">>;
+  setChatRankingService(service: NonNullable<BotApplication["chatRankingService"]>): void { this.chatRankingService = service; }
   private scheduledModelCallService?: Pick<ScheduledModelCallService, "tick">;
   setScheduledModelCallService(service: Pick<ScheduledModelCallService, "tick">): void { this.scheduledModelCallService = service; }
   private readonly participationService: GroupParticipationService;
@@ -1012,7 +1011,7 @@ export class BotApplication {
     }
     const input = requestExecutionText(understanding.input, sourceText);
     const ask = (text: string) => this.sendText(group.groupId, text);
-    if (understanding.action !== "reminder" && understanding.missingFields.length) {
+    if (understanding.action !== "reminder" && understanding.action !== "chat_ranking" && understanding.missingFields.length) {
       const prompts = { target: "你指的是谁或哪一项？", reference: "请发一下要参考的内容。", instruction: "你希望我怎么处理？", time: "哪一天、几点提醒？", content: "到时要提醒你什么？", query: "想查什么内容？", period: "想看今天、昨天，还是最近一小时？" };
       await ask(prompts[understanding.missingFields[0]!]); return "waiting";
     }
@@ -1045,16 +1044,8 @@ export class BotApplication {
         await this.handleChatSummary(group, event, commands, { request: parseChatSummaryRequest(input, now) ?? parseChatSummaryRequest(`总结${input}聊天`, now), now }); return;
       }
       case "chat_ranking": {
-        const currentText = Array.isArray(event.message) ? structuredRequestText(event.message) : event.message;
-        const archive = parseArchivedChatRankingRequest(currentText);
-        if (archive) { await this.handleChatRanking(group, event, commands, { archive }); return; }
-        const days = naturalChatRankingDays(currentText);
-        if (days !== undefined) { await this.handleChatRanking(group, event, commands, { days }); return; }
-        if (/前天|本周|这周|上周|本月|上个月/u.test(currentText) || asksForHistoricalChatRanking(currentText)) {
-          await ask(MSG_HISTORICAL_RANKING_USAGE);
-          return;
-        }
-        await this.handleChatRanking(group, event, commands, { period: /昨天|昨日/u.test(currentText) ? "yesterday" : /小时/u.test(currentText) ? "recent_hour" : "today" });
+        const query = this.chatRankingInput(event, commands, true) ?? { kind: "usage" };
+        await this.handleChatRanking(group, event, commands, query);
         return;
       }
     }
@@ -1881,21 +1872,12 @@ export class BotApplication {
     return parseGroupMessage(segments,this.botQq);
   }
 
-  private chatRankingInput(event: NapcatGroupMessageEvent, commands: SystemCommandConfig[]): ChatRankingInput | undefined {
+  private chatRankingInput(event: NapcatGroupMessageEvent, commands: SystemCommandConfig[], understood = false): ChatRankingQuery | undefined {
     const text = extractCommandText(event.message), command = matchRuntimeCommand(text, commands, "chat_ranking");
-    if (command) return { days: parseChatRankingDays(command.suffix), period: parseChatRankingPeriod(command.suffix), archive: parseArchivedChatRankingRequest(command.suffix) };
-    if (isSystemCommandText(text, commands) || !this.assistanceFacts(event).hasAtBot) return undefined;
+    if (command) return parseChatRankingQuery(command.suffix, true);
+    if (isSystemCommandText(text, commands) || (!understood && !this.assistanceFacts(event).hasAtBot)) return undefined;
     const currentText = Array.isArray(event.message) ? structuredRequestText(event.message) : event.message;
-    const archive = parseArchivedChatRankingRequest(currentText);
-    if (archive) return { archive };
-    const days = naturalChatRankingDays(currentText);
-    if (days !== undefined) return { days };
-    if (/(?:本群|群聊|发言|水群)(?:的)?(?:排行榜|排行版|排行|排名|榜单|榜)/u.test(currentText) &&
-        asksForHistoricalChatRanking(currentText) && !/(?:画|绘制|生成|制作|海报)/u.test(currentText)) {
-      return { historicalUnsupported: true };
-    }
-    const period = naturalChatRankingPeriod(text);
-    return period ? { period } : undefined;
+    return parseChatRankingQuery(currentText);
   }
 
   async isChatRankingMessage(event: NapcatGroupMessageEvent): Promise<boolean> {
@@ -1905,38 +1887,42 @@ export class BotApplication {
   }
 
   private readonly pendingChatRankings = new Set<string>();
-  private async handleChatRanking(group: GroupBotConfig, event: NapcatGroupMessageEvent, commands: SystemCommandConfig[], override?: ChatRankingInput): Promise<boolean> {
-    const input = override ?? this.chatRankingInput(event, commands);
+  private async handleChatRanking(group: GroupBotConfig, event: NapcatGroupMessageEvent, commands: SystemCommandConfig[], override?: ChatRankingQuery): Promise<boolean> {
+    let input = override ?? this.chatRankingInput(event, commands);
     if (!input) return false;
     const policy = commands.find(command => command.id === "chat_ranking");
     if (policy && !await this.canUseRuntimeCommand(policy, group, event)) return true;
     if (!this.isCapabilityEnabled("daily_reports")) { await this.rejectCapability(group.groupId, "daily_reports"); return true; }
-    if (input.historicalUnsupported) { await this.sendText(group.groupId, MSG_HISTORICAL_RANKING_USAGE); return true; }
+    if (input.kind === "usage") { await this.sendText(group.groupId, MSG_CHAT_RANKING_USAGE); return true; }
     const helpCommand = policy?.primary ?? "#排行";
-    const days = input.days;
-    if (days !== undefined && !isChatRankingDayCount(days)) {
+    if (input.kind === "total" && !isChatRankingDayCount(input.days)) {
       await this.sendText(group.groupId, `请选择 1 到 30 个完整日，例如「${helpCommand} 近7天」。`);
-      return true;
-    }
-    if (!input.period && !input.archive && days === undefined) {
-      await this.sendText(group.groupId, `可发送「${helpCommand}」「${helpCommand} 昨天」「${helpCommand} 最近一小时」或「${helpCommand} 近7天」。`);
       return true;
     }
     const service = this.chatRankingService;
     if (!service || !service.isRolloutEnabled(group.groupId)) { await this.sendText(group.groupId, "本群暂未开启聊天排行。"); return true; }
+    const request = { groupId: group.groupId, userId: String(event.user_id), sourceMessageId: String(event.message_id) };
+    if (input.kind === "correction") {
+      if (!service.hasRecentDeliveredRanking?.(request, this.assistanceFacts(event).replyMessageId)) {
+        await this.sendText(group.groupId, "请直接问「全群可查发言总榜」，我会把可查的完整日合在一起统计。");
+        return true;
+      }
+      input = { kind: "total", days: MAX_CHAT_RANKING_DAYS, scope: "all" };
+    }
     if (this.pendingChatRankings.has(group.groupId)) { await this.sendText(group.groupId, "本群排行榜正在整理，请稍等这次结果。"); return true; }
     this.pendingChatRankings.add(group.groupId);
     const now = new Date();
     try {
-      const members = input.period || days !== undefined ? await this.safeListGroupMembers(group.groupId) : [];
+      const members = input.kind === "archive" ? [] : await this.safeListGroupMembers(group.groupId);
       const current = await this.groupConfigService.getGroup(group.groupId);
       const currentPolicy = (await this.getRuntimeCommands()).find(command => command.id === "chat_ranking");
       if (current && current.enabled !== false && !this.isBlacklistedUser(current, String(event.user_id)) &&
           this.isCapabilityEnabled("daily_reports") && (!currentPolicy || await this.canUseRuntimeCommand(currentPolicy, current, event))) {
-        if (input.archive) {
-          await this.sendArchivedChatRanking(current, event, input.archive, now);
-        } else if (input.period || days !== undefined) {
-          await service.send({ group: current, userId: String(event.user_id), sourceMessageId: String(event.message_id), members, now, period: input.period, days }, this.transport);
+        if (input.kind === "archive") {
+          await this.sendArchivedChatRanking(current, event, input.request, now);
+        } else {
+          const scope = input.kind === "live" ? { period: input.period } : { days: input.days, scope: input.scope };
+          await service.send({ ...request, group: current, members, now, ...scope }, this.transport);
         }
       }
     } catch (error) {
