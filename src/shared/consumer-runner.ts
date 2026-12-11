@@ -51,6 +51,7 @@ export interface IngressMessageRowLike {
   user_id: string;
   msg_id: string;
   msg_time: number;
+  created_at?: number;
   text: string;
   images_json?: string;
   canonical_segments_json?: string | null;

@@ -9,24 +9,51 @@ const PUBLISHED_TIME = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 
-export function parseXPostLookup(message: NapcatGroupMessageEvent["message"], botQq: string): string | undefined {
+export const X_POST_ACCOUNT_PROMPT = "请引用这条消息，发一下 X 的 @用户名或主页链接，我来查最新原创帖。";
+
+export type XPostLookupRequest =
+  | { kind: "lookup"; account: string }
+  | { kind: "clarify" }
+  | { kind: "supplement"; account: string; replyId: string };
+
+function readXAccount(text: string): string | undefined {
+  if (/^tibo$/i.test(text)) return "thsottiaux";
+  const handle = /^(@[a-z0-9_]{1,15})$/i.exec(text)?.[1] ??
+    /^(?:https?:\/\/)?(?:www\.)?(?:x\.com|twitter\.com)\/([a-z0-9_]{1,15})\/?(?:\?[^\s]*)?$/i.exec(text)?.[1];
+  return normalizeXHandle(handle);
+}
+
+export function parseXPostLookup(message: NapcatGroupMessageEvent["message"], botQq: string): XPostLookupRequest | undefined {
   if (!Array.isArray(message) || !message.length) return;
   let mentioned = false;
+  let replyId: string | undefined;
   const text: string[] = [];
   for (const segment of message) {
     if (typeof segment === "string") return;
     if (segment.type === "at" && String(segment.data?.qq) === botQq) {
       mentioned = true;
+    } else if (segment.type === "reply" && !replyId && segment.data?.id) {
+      replyId = String(segment.data.id);
     } else if (segment.type === "text") {
       text.push(segment.data?.text ?? "");
     } else {
       return;
     }
   }
+  const input = text.join("").trim();
+  if (input.length > 240) return;
+  const command = input.replace(/[？?。！!]+$/u, "").trim();
+  const suppliedAccount = replyId && readXAccount(command);
+  if (replyId && suppliedAccount) return { kind: "supplement", account: suppliedAccount, replyId };
   if (!mentioned) return;
-  const command = text.join("").trim();
-  if (/^tibo[ \t]*最新推文$/i.test(command)) return "thsottiaux";
-  return normalizeXHandle(/^(?:查[ \t]*)?(@[a-z0-9_]{1,15})[ \t]*最新推文$/i.exec(command)?.[1]);
+
+  const question = command.replace(/(?:吗|么|吧)$/u, "").trimEnd();
+  const intent = /^(?:(?<verb>(?:请|能不能|可不可以|可以|能)?\s*(?:帮我\s*)?(?:查找|查询|查|看看|看|搜)\s*(?:一下\s*)?))?(?<target>.*?)\s*(?:的\s*)?最新\s*(?:原创\s*)?(?:推文|帖子|帖)(?:\s*(?:是什么|发了什么|说了什么))?$/iu.exec(question);
+  if (!intent?.groups) return;
+  const target = intent.groups.target?.trim() ?? "";
+  const account = readXAccount(target);
+  if (account) return { kind: "lookup", account };
+  if (intent.groups.verb && (!target || /^[\p{L}\p{N}_ .-]{1,32}$/u.test(target))) return { kind: "clarify" };
 }
 
 interface DatedPost extends XPost {

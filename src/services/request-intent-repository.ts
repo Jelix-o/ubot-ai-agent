@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { SharedDb, IngressMessageRow } from "../shared/sqlite.js";
 import { isImageCritiqueRequest } from "./member-evaluation-request.js";
 import { REQUEST_ACTIONS, REQUEST_MISSING_FIELDS, requestMediaSourceRowIds, type RequestUnderstanding } from "./request-understanding.js";
+import { X_POST_ACCOUNT_PROMPT } from "./x-post-lookup.js";
 
 interface RouteRow { source_row_id: number; status: "classifying" | "classified" | "unavailable"; lease_token: string | null; lease_expires_at: number | null; result_json: string | null; error_code: string | null }
 const PENDING_REQUEST_TTL_MS = 120_000;
@@ -150,15 +151,31 @@ export class RequestIntentRepository {
     }
   }
 
-  quotedMemberEvaluation(message: IngressMessageRow, replyId: string): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+  private quotedRequestSource(
+    message: Pick<IngressMessageRow, "id" | "group_id" | "created_at">,
+    replyId: string,
+    replyText: string | null = null,
+  ): IngressMessageRow | undefined {
     if (this.shared.isRetracted(message.group_id, replyId)) return undefined;
     const row = this.shared.db.prepare(`SELECT m.* FROM outbox o JOIN messages m ON m.id=o.request_source_row_id
       WHERE o.group_id=? AND o.platform_message_id=? AND o.kind='text' AND o.status='sent'
         AND o.sent_at BETWEEN ? AND ? AND m.group_id=o.group_id AND m.id<?
-      ORDER BY o.id DESC LIMIT 1`).get(message.group_id, replyId, message.created_at - PENDING_REQUEST_TTL_MS, message.created_at, message.id) as unknown as IngressMessageRow | undefined;
+        AND (? IS NULL OR o.text=?)
+      ORDER BY o.id DESC LIMIT 1`).get(message.group_id, replyId, message.created_at - PENDING_REQUEST_TTL_MS,
+        message.created_at, message.id, replyText, replyText) as unknown as IngressMessageRow | undefined;
+    return row && !this.shared.isRetracted(row.group_id, row.msg_id) ? row : undefined;
+  }
+
+  quotedXPostClarification(message: Pick<IngressMessageRow, "id" | "group_id" | "created_at" | "user_id">, replyId: string): IngressMessageRow | undefined {
+    const row = this.quotedRequestSource(message, replyId, X_POST_ACCOUNT_PROMPT);
+    if (row?.user_id === message.user_id && row.processable === 1 && row.is_bot_msg === 0) return row;
+  }
+
+  quotedMemberEvaluation(message: IngressMessageRow, replyId: string): { row: IngressMessageRow; result: RequestUnderstanding } | undefined {
+    const row = this.quotedRequestSource(message, replyId);
     const result = row && this.get(row.id)?.result;
     if (row && result?.action === "member_evaluation" && result.modelId === "host" &&
-        !isImageCritiqueRequest(row.text) && !this.shared.isRetracted(row.group_id, row.msg_id)) return { row, result };
+        !isImageCritiqueRequest(row.text)) return { row, result };
     return undefined;
   }
 

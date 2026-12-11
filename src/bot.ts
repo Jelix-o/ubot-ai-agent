@@ -1,6 +1,6 @@
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
-import { parseXPostLookup, type XPostLookupService } from "./services/x-post-lookup.js";
+import { parseXPostLookup, X_POST_ACCOUNT_PROMPT, type XPostLookupRequest, type XPostLookupService } from "./services/x-post-lookup.js";
 import { naturalMemeSelector } from "./services/meme-request-intent.js";
 import { requestExecutionText, requestMediaSourceRowIds, type RequestUnderstanding } from "./services/request-understanding.js";
 import type { NaturalImageIntentDetails } from "./services/natural-image-request.js";
@@ -565,15 +565,17 @@ export class BotApplication {
     this.xPostLookup = { groups, service };
   }
 
-  getXPostLookupAccount(event: NapcatGroupMessageEvent): string | undefined {
-    if (!this.xPostLookup?.groups.has(String(event.group_id))) return undefined;
-    return parseXPostLookup(event.message, this.botQq);
+  getXPostLookupRequest(groupId: string, message: NapcatGroupMessageEvent["message"]): XPostLookupRequest | undefined {
+    if (!this.xPostLookup?.groups.has(groupId)) return undefined;
+    return parseXPostLookup(message, this.botQq);
   }
 
-  async handleXPostLookup(event: NapcatGroupMessageEvent, account: string): Promise<void> {
+  async handleXPostLookup(event: NapcatGroupMessageEvent, request: Exclude<XPostLookupRequest, { kind: "supplement" }>): Promise<void> {
     const groupId = String(event.group_id);
     if (String(event.user_id) === this.botQq || !(await this.requestUnderstandingPolicy(event)).allowed) return;
-    const text = await this.xPostLookup?.service?.lookup(account) ?? "X 查帖暂未配置，请联系管理员。";
+    const text = request.kind === "clarify"
+      ? X_POST_ACCOUNT_PROMPT
+      : await this.xPostLookup?.service?.lookup(request.account) ?? "X 查帖暂未配置，请联系管理员。";
     if ((await this.requestUnderstandingPolicy(event)).allowed) {
       await this.sendText(groupId, text, String(event.message_id));
     }

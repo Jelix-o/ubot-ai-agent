@@ -82,7 +82,7 @@ npm run dev
 
 在后台持久化环境中设置 `UBOT_X_POST_FXTWITTER_BACKUP=true` 可启用免费的 [FxTwitter 公共时间线](https://api.fxtwitter.com/2/openapi.json) 兜底。每五分钟检查 `UBOT_X_POST_ACCOUNT` 从首次启用后发布的原创、引用和回复，与 Webhook 共用去重记录。Tibo 时间线部分不可用时，也从 [Codex Reset News](https://www.codexreset-news.com/developers?lang=en) 的公开存档查找待核对的帖子。推送取决于公开来源的可用性及覆盖范围。
 
-在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`，也可以输入 `Tibo最新推文` 查询该账号的原创帖。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
+在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`、`能查一下 @<X_HANDLE> 的最新推文吗？` 或 `Tibo最新推文`。也可以用 X 主页链接指定账号。机器人询问账号时，可在两分钟内引用提示并补上用户名或主页链接。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
 
 <a id="commands"></a>
 ## 群聊指令
@@ -460,12 +460,16 @@ Gemini 已退役，不接收新密钥；旧凭据必须在发行方吊销并撤�
 ## 本版更新
 
 <!-- release-notes:start -->
+### v4.5.26
+
+- 群内查 X 最新原创帖支持自然问法、主页链接和引用回复补充账号。
+
+<!-- release-notes:end -->
+
 ### v4.5.25
 
 - 支持通过发言榜指令或 @ 机器人查询近 1 至 30 个完整日的群友发言总榜，以及发起人每日获得第一、第二、第三的次数。
 - 历史发言榜保留每日汇总，记录不足时标明实际统计范围。
-
-<!-- release-notes:end -->
 
 ### v4.5.24
 

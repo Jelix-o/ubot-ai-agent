@@ -5,10 +5,25 @@ import { parseXPostLookup, XPostLookupService } from "./x-post-lookup.js";
 test("X lookup requires a structured bot mention and matches the Tibo alias and public handles", () => {
   const at = { type: "at", data: { qq: "12345" } };
   const text = (value: string) => ({ type: "text", data: { text: value } });
-  assert.equal(parseXPostLookup([at, text(" Tibo最新推文")], "12345"), "thsottiaux");
-  assert.equal(parseXPostLookup([at, text("查 @OpenAI 最新推文")], "12345"), "openai");
+  const tibo = { kind: "lookup", account: "thsottiaux" };
+  assert.deepEqual(parseXPostLookup([at, text(" Tibo最新推文")], "12345"), tibo);
+  assert.deepEqual(parseXPostLookup([at, text("能查一下Tibo的最新推文吗？")], "12345"), tibo);
+  for (const input of ["查 @OpenAI 最新推文", "能查一下 @OpenAI 的最新推文吗", "查 https://x.com/OpenAI?s=09 的最新推文"]) {
+    assert.deepEqual(parseXPostLookup([at, text(input)], "12345"), { kind: "lookup", account: "openai" });
+  }
+  assert.deepEqual(parseXPostLookup([at, text("请查一下最新推文")], "12345"), { kind: "clarify" });
+  assert.deepEqual(parseXPostLookup([at, text("能查一下某个博主的最新推文吗")], "12345"), { kind: "clarify" });
+  const reply = { type: "reply", data: { id: "812" } };
+  assert.deepEqual(parseXPostLookup([reply, at, text("@thsottiaux")], "12345"), {
+    kind: "supplement", account: "thsottiaux", replyId: "812",
+  });
+  assert.deepEqual(parseXPostLookup([reply, text("https://x.com/OpenAI")], "12345"), {
+    kind: "supplement", account: "openai", replyId: "812",
+  });
   assert.equal(parseXPostLookup([text("[CQ:at,qq=12345] Tibo最新推文")], "12345"), undefined);
-  assert.equal(parseXPostLookup([at, text("查 X 最新推文")], "12345"), undefined);
+  for (const input of ["@thsottiaux", "你怎么看 Tibo 的最新推文？", "不能查 Tibo 的最新推文", "查 https://x.com/OpenAI/status/123 的最新推文"]) {
+    assert.equal(parseXPostLookup([at, text(input)], "12345"), undefined);
+  }
 });
 
 test("X lookup skips replies, quotes and reposts, checks for a newer result than a pinned post, and reuses results", async () => {

@@ -259,8 +259,7 @@ export class WorkerApp {
         if (await this.isBlacklistedMessage(message)) {
           return `${message.group_id}:blacklisted`;
         }
-        if (message.has_at_bot && restoreCanonicalMessageSegments(message.canonical_segments_json) &&
-            this.options.botApp.getXPostLookupAccount?.(this.buildEvent(message))) {
+        if (this.resolveXPostLookup(message)) {
           return `${message.group_id}:x-post-lookup:${message.user_id}`;
         }
         if (await this.options.botApp.isChatRankingMessage?.(this.buildEvent(message))) return `${message.group_id}:ranking:${message.user_id}`;
@@ -365,6 +364,21 @@ export class WorkerApp {
     return this.options.botApp.runWithRequestContext?.(sourceRowId, task) ?? task();
   }
 
+  private resolveXPostLookup(message: Pick<IngressMessageRow, "id" | "group_id" | "user_id"> &
+    Partial<Pick<IngressMessageRow, "created_at" | "has_at_bot" | "reply_to" | "canonical_segments_json">>) {
+    if (!message.has_at_bot && !message.reply_to) return;
+    const segments = restoreCanonicalMessageSegments(message.canonical_segments_json);
+    if (!segments) return;
+    const request = this.options.botApp.getXPostLookupRequest?.(message.group_id, segments);
+    if (request?.kind !== "supplement") return request;
+    if (request.replyId !== message.reply_to || message.created_at === undefined) return;
+    const source = this.requestIntents.quotedXPostClarification({ ...message, created_at: message.created_at }, request.replyId);
+    const sourceSegments = restoreCanonicalMessageSegments(source?.canonical_segments_json);
+    if (sourceSegments && this.options.botApp.getXPostLookupRequest(message.group_id, sourceSegments)?.kind === "clarify") {
+      return { kind: "lookup", account: request.account } as const;
+    }
+  }
+
   private async trackAssistedRequest(message:Parameters<WorkerApp["buildEvent"]>[0]&{id:number},kind:"conversation"|"image"):Promise<void> {
     if(await this.options.botApp.canTrackAssistedRequest?.(this.buildEvent(message as IngressMessageRow),kind))this.requestFeedback.track(message.id,kind);
   }
@@ -376,6 +390,7 @@ export class WorkerApp {
       user_id: string;
       msg_id: string;
       msg_time: number;
+      created_at?: number;
       text: string;
       images_json?: string;
       sender_card?: string | null;
@@ -442,18 +457,19 @@ export class WorkerApp {
       return;
     }
 
+    if (currentKey === `${message.group_id}:x-post-lookup:${message.user_id}`) {
+      const request = this.resolveXPostLookup(message);
+      if (request) {
+        await this.runWithRequestContext(message.id, () => this.options.botApp.handleXPostLookup(this.buildEvent(message), request));
+      }
+      await done();
+      return;
+    }
     if (await this.options.botApp.isChatRankingMessage?.(this.buildEvent(message))) {
       this.requestFeedback.track(message.id, "task"); this.requestFeedback.start(message.id);
       await this.runWithRequestContext(message.id, () => this.options.botApp.handleGroupMessage(this.buildEvent(message), undefined, undefined, { naturalImageRoutingDecided: true }));
       this.requestFeedback.finish(message.id);
       await done(); return;
-    }
-    if (currentKey === `${message.group_id}:x-post-lookup:${message.user_id}`) {
-      const event = this.buildEvent(message);
-      const account = this.options.botApp.getXPostLookupAccount(event);
-      if (account) await this.runWithRequestContext(message.id, () => this.options.botApp.handleXPostLookup(event, account));
-      await done();
-      return;
     }
     if (await this.options.botApp.isChatSummaryMessage?.(this.buildEvent(message))) {
       this.requestFeedback.track(message.id, "task"); this.requestFeedback.start(message.id);

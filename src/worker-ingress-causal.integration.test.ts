@@ -13,6 +13,7 @@ import { parseGroupMessage } from "./utils/message-parser.js";
 import { serializeCanonicalMessageSegments } from "./utils/persisted-message-segments.js";
 import { ImageRequestRepository } from "./services/image-request-repository.js";
 import { enqueueXPost, processQueuedXPost } from "./services/x-post-relay.js";
+import { X_POST_ACCOUNT_PROMPT } from "./services/x-post-lookup.js";
 import { ImagePreviewArchiveService } from "./services/image-preview-archive-service.js";
 import { RequestIntentRepository } from "./services/request-intent-repository.js";
 import type { RequestUnderstandingRouter, RequestUnderstandingInput, RequestUnderstanding } from "./services/request-understanding.js";
@@ -773,6 +774,65 @@ test("Ingress -> WorkerApp -> outbox -> real QQ receipt -> quoted causal chain",
     "SELECT verified_mention_user_ids_json FROM messages WHERE group_id = ? AND msg_id = ?",
   ).get(GROUP_ID, "104") as { verified_mention_user_ids_json: string };
   assert.deepEqual(JSON.parse(persistedEvaluation.verified_mention_user_ids_json), ["2409332588"]);
+});
+
+test("natural X lookups and account supplements use the dedicated QQ reply path", async (t) => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "worker-x-post-lookup-"));
+  const restoreEnvironment = setRequiredEnvironment(await reservePort());
+  const db = openSharedDb(dataDir);
+  const napcat = new FakeNapCatTransport();
+  const ai = new CapturingAiService();
+  const bot = createBot(new WorkerTransport(db), new ConversationContextRepository(db), ai);
+  const calls: string[] = [];
+  const unavailable = "X 查询暂时不可用，请稍后再试。";
+  bot.setXPostLookup(new Set([GROUP_ID]), { async lookup(account) {
+    calls.push(account);
+    return account === "thsottiaux" ? "最新原创帖\nhttps://x.com/thsottiaux/status/1" : unavailable;
+  } });
+  const ingress = new IngressApp({ botQq: BOT_QQ, dataDir, metricsDir: path.join(dataDir, "shared", "metrics") }, napcat);
+  const worker = new WorkerApp({
+    dataDir, sharedDb: db, botApp: bot, consumerKey: "worker:x-post-lookup", isBlacklistedUser: async () => false,
+  });
+  t.after(async () => {
+    await worker.stop();
+    await bot.stop();
+    await ingress.stop();
+    db.close();
+    restoreEnvironment();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  await ingress.start();
+  worker.start();
+  const send = (messageId: number, text: string, replyToMessageId?: string, hasAtBot = true) => {
+    napcat.emit("groupMessage", inboundEvent({
+      messageId, text, replyToMessageId, hasAtBot, eventTimeSeconds: Math.floor(Date.now() / 1_000),
+    }));
+  };
+  send(811, "能查一下Tibo的最新推文吗");
+  await waitFor(() => napcat.sent.length === 1);
+  assert.match(napcat.sent[0]!.text, /https:\/\/x\.com\/thsottiaux\/status\/1$/);
+
+  send(812, "请查一下某个博主的最新推文");
+  await waitFor(() => napcat.sent.length === 2);
+  assert.equal(napcat.sent[1]!.text, X_POST_ACCOUNT_PROMPT);
+  const clarificationId = napcat.sent[1]!.platformMessageId;
+  await waitFor(() => db.isKnownBotMessage(GROUP_ID, clarificationId));
+  const quotedAt = Date.now();
+  const intents = new RequestIntentRepository(db);
+  const followUp = { id: Number.MAX_SAFE_INTEGER, group_id: GROUP_ID, user_id: USER_ID, created_at: quotedAt };
+  assert.ok(intents.quotedXPostClarification(followUp, clarificationId));
+  assert.equal(intents.quotedXPostClarification({ ...followUp, user_id: "20002" }, clarificationId), undefined);
+  assert.equal(intents.quotedXPostClarification({ ...followUp, group_id: "100200" }, clarificationId), undefined);
+  assert.equal(intents.quotedXPostClarification({ ...followUp, created_at: quotedAt + 121_000 }, clarificationId), undefined);
+  assert.equal(intents.quotedXPostClarification(followUp, napcat.sent[0]!.platformMessageId), undefined);
+
+  send(813, "@OtherAccount", clarificationId, false);
+  await waitFor(() => napcat.sent.length === 3);
+  assert.equal(napcat.sent[2]!.text, unavailable);
+  assert.deepEqual(calls, ["thsottiaux", "otheraccount"]);
+  assert.equal(ai.calls.length, 0);
+  assert.equal(routeForMessage(db, "811"), undefined);
+  assert.equal(routeForMessage(db, "813"), undefined);
 });
 
 test("Ingress and worker preserve a quoted member and real @ for ordinary relationship questions", async (t) => {
