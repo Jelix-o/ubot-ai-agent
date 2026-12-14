@@ -64,6 +64,30 @@ test("durable message recall migration upgrades an existing v3.0.37-style databa
   upgraded.close();
 });
 
+test("X post display-name migration preserves already queued posts", t => {
+  const dbPath = tempDb(t);
+  const old = new SharedDb(dbPath);
+  old.db.exec("DELETE FROM schema_migrations WHERE version >= 38");
+  old.db.exec("ALTER TABLE x_post_translations DROP COLUMN author_display_name");
+  old.db.prepare("INSERT INTO x_post_events (tweet_id, received_at) VALUES (?, ?)").run("100", 1);
+  old.db.prepare(
+    "INSERT INTO x_post_translations (tweet_id, author, body, groups_json, attempts, next_attempt_at, post_type, related_tweet_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run("100", "example", "queued", "[\"group\"]", 0, 1, "original", null);
+  old.close();
+
+  const upgraded = new SharedDb(dbPath);
+  const row = upgraded.db.prepare("SELECT author, author_display_name, body FROM x_post_translations WHERE tweet_id = ?").get("100") as {
+    author: string;
+    author_display_name: string | null;
+    body: string;
+  };
+  assert.equal(row.author, "example");
+  assert.equal(row.author_display_name, null);
+  assert.equal(row.body, "queued");
+  assert.equal(upgraded.listSchemaMigrations().filter(migration => migration.version === 38).length, 1);
+  upgraded.close();
+});
+
 test("participation decisions persist the latest auditable policy result per source message", (t) => {
   const db = new SharedDb(tempDb(t));
 
@@ -274,6 +298,7 @@ test("versioned migrations are recorded once and provision V3 authority tables",
       { version: 35, name: "queue-cloud-x-post-translations" },
       { version: 36, name: "track-cloud-x-post-types" },
       { version: 37, name: "archive-daily-chat-ranking-counts" },
+      { version: 38, name: "store-cloud-x-post-author-display-names" },
     ],
   );
   const tables = first.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
@@ -294,12 +319,14 @@ test("versioned migrations are recorded once and provision V3 authority tables",
   assert.equal(tables.some((table) => table.name === "image_intent_routes"), true);
   assert.equal(tables.some((table) => table.name === "message_execution_leases"), true);
   assert.equal(tables.some((table) => table.name === "image_pending_requests"), true);
+  assert.equal((first.db.prepare("PRAGMA table_info(x_post_translations)").all() as Array<{ name: string }>)
+    .some((column) => column.name === "author_display_name"), true);
   first.close();
 
   const second = new SharedDb(dbPath);
   assert.deepEqual(
     second.listSchemaMigrations().map((migration) => migration.version),
-    Array.from({ length: 37 }, (_, i) => i + 1),
+    Array.from({ length: 38 }, (_, i) => i + 1),
     "reopening must not apply or record the same migration twice",
   );
   second.close();
@@ -1236,7 +1263,7 @@ test("image editing and image-request migrations upgrade v4.1.12 archives", t =>
   old.close();
   const upgraded = new SharedDb(dbPath);
   assert.equal(upgraded.db.prepare("SELECT text FROM outbox WHERE id = ?").get(id)?.text, "pending text");
-  assert.equal(upgraded.listSchemaMigrations().at(-1)?.version, 37);
+  assert.equal(upgraded.listSchemaMigrations().at(-1)?.version, 38);
   const columns = upgraded.db.prepare("PRAGMA table_info(image_previews)").all() as Array<{ name: string; dflt_value: string | null }>;
   assert.equal(columns.find(column => column.name === "publication_state")?.dflt_value, "'published'");
   const now = Date.now();

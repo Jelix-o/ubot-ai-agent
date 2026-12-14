@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { formatXPostAuthor, formatXPostContent } from "./x-post-relay.js";
 import { parseXPostLookup, XPostLookupService } from "./x-post-lookup.js";
+
+test("X post output removes links from translated, original, Markdown, and display-name text", () => {
+  assert.equal(
+    formatXPostContent("译文 https://x.com/example/status/1 x.com/example t.co/abc 看看x.com/inside 看看t.co/inside plain.example.com:8080/path?x=1#part [保留](https://example.com/path)", "原文"),
+    "译文 看看 看看 保留",
+  );
+  assert.equal(formatXPostContent("", "原文 www.example.com twitter.com/example/status/1"), "原文");
+  assert.equal(formatXPostAuthor("Tibo https://example.com", "thsottiaux"), "Tibo");
+  assert.equal(formatXPostAuthor(undefined, "thsottiaux"), "@thsottiaux");
+});
 
 test("X lookup requires a structured bot mention and matches the Tibo alias and public handles", () => {
   const at = { type: "at", data: { qq: "12345" } };
@@ -28,7 +39,7 @@ test("X lookup requires a structured bot mention and matches the Tibo alias and 
 
 test("X lookup skips replies, quotes and reposts, checks for a newer result than a pinned post, and reuses results", async () => {
   const original = {
-    text: "Translate this", author: { username: "openai" }, is_reply: false, is_quote: false, is_retweet: false,
+    text: "Translate this https://t.co/source", author: { username: "openai", name: "OpenAI" }, is_reply: false, is_quote: false, is_retweet: false,
   };
   const pin = { ...original, id: "1", created_at: "2020-01-01T00:00:00Z" };
   const recent = { ...original, id: "88", created_at: "2026-12-04T05:30:00Z" };
@@ -36,7 +47,7 @@ test("X lookup skips replies, quotes and reposts, checks for a newer result than
   let translations = 0;
   const service = new XPostLookupService("test-key", async () => {
     translations += 1;
-    return "译文 [CQ:at,qq=all]";
+    return "译文 https://x.com/openai/status/88 [CQ:at,qq=all]";
   }, async input => {
     calls += 1;
     const url = new URL(String(input));
@@ -52,11 +63,21 @@ test("X lookup skips replies, quotes and reposts, checks for a newer result than
   const [first, second] = await Promise.all([service.lookup("openai"), service.lookup("openai")]);
   assert.equal(first, second);
   assert.equal(await service.lookup("openai"), first);
-  assert.match(first, /北京时间.*13:30/);
-  assert.match(first, /译文 &#91;CQ:at,qq=all&#93;/);
-  assert.match(first, /https:\/\/x\.com\/openai\/status\/88$/);
+  assert.equal(first, "OpenAI 最新原创帖\n译文 &#91;CQ:at,qq=all&#93;");
+  assert.doesNotMatch(first, /(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu);
   assert.equal(calls, 2);
   assert.equal(translations, 1);
+});
+
+test("X lookup falls back to the link-free source text when translation is unavailable", async () => {
+  const post = {
+    id: "88", created_at: "2026-12-04T05:30:00Z", text: "Original https://t.co/source",
+    author: { username: "thsottiaux", name: "Tibo" }, is_reply: false, is_quote: false, is_retweet: false,
+  };
+  const service = new XPostLookupService("test-key", async () => "untranslated", async () => Response.json({ tweets: [post] }));
+  const result = await service.lookup("thsottiaux");
+  assert.equal(result, "Tibo 最新原创帖\nOriginal");
+  assert.doesNotMatch(result, /(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu);
 });
 
 test("X lookup distinguishes provider credit exhaustion", async () => {

@@ -1,7 +1,7 @@
 import { logWarn } from "../logger.js";
 import type { SharedDb } from "../shared/sqlite.js";
 import type { GroupBotConfig } from "../types.js";
-import { enqueueXPost, groupReceivesXPosts, normalizeXHandle, type XPost } from "./x-post-relay.js";
+import { enqueueXPost, groupReceivesXPosts, normalizeXDisplayName, normalizeXHandle, type XPost } from "./x-post-relay.js";
 
 const API = "https://api.fxtwitter.com/2";
 const TIBO_ARCHIVE = "https://www.codexreset-news.com/api/v1/tibo/history?limit=40";
@@ -32,7 +32,9 @@ function readFxPost(status: Record<string, unknown>, author: string, id: string)
   const quote = object(status.quote);
   if (!reply && status.replying_to !== null) return undefined;
   return {
-    author, id,
+    author,
+    authorDisplayName: normalizeXDisplayName(object(status.author)?.name),
+    id,
     text: typeof status.text === "string" ? status.text.trim().slice(0, 2000) : "",
     type: reply ? "reply" : quote ? "quote" : "original",
     relatedId: postId(reply ? reply.status : quote?.id),

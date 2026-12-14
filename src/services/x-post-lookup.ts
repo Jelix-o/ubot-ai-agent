@@ -1,14 +1,9 @@
 import type { NapcatGroupMessageEvent } from "../types.js";
-import { formatXPostTranslation, normalizeXHandle, readTwitterApisTweet, translateXPost, type XPost } from "./x-post-relay.js";
+import { formatXPostAuthor, formatXPostContent, normalizeXHandle, readTwitterApisTweet, translateXPost, type XPost } from "./x-post-relay.js";
 
 const CACHE_TTL_MS = 60_000;
 const MAX_CACHE_ENTRIES = 256;
 const MAX_PAGES = 3;
-const PUBLISHED_TIME = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai",
-  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-});
-
 export const X_POST_ACCOUNT_PROMPT = "请引用这条消息，发一下 X 的 @用户名或主页链接，我来查最新原创帖。";
 
 export type XPostLookupRequest =
@@ -142,14 +137,12 @@ export class XPostLookupService {
     try {
       translation = await translateXPost(latest.text, this.translate);
     } catch {
-      // The link remains useful when the translator is unavailable.
+      // The source post is sent when translation is unavailable.
     }
     return {
       text: [
-        "@" + account + " 最新原创帖",
-        "北京时间 " + PUBLISHED_TIME.format(latest.publishedAt),
-        formatXPostTranslation(translation, Boolean(latest.text)),
-        "https://x.com/" + account + "/status/" + latest.id,
+        formatXPostAuthor(latest.authorDisplayName, account) + " 最新原创帖",
+        formatXPostContent(translation, latest.text),
       ].filter(Boolean).join("\n"),
       cacheable: Boolean(translation) || !latest.text,
     };

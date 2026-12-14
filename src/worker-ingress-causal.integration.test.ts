@@ -420,15 +420,15 @@ test("Ingress applies current mute policy to queued deliveries, batches, and gen
 
   const subscribed = { ...groupConfig, groupId: "speaking-group", botMuted: false, xPostSubscription: "example" };
   state.saveGroup(subscribed);
-  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "100", text: "release", type: "original" }), { queued: 1 });
+  assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", authorDisplayName: "示例账号", id: "100", text: "release", type: "original" }), { queued: 1 });
   await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   await emitter.runEmitterSafely();
-  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
+  assert.equal(transport.sent.at(-1)?.text, "示例账号 发布了 X 原创帖\n发布");
   assert.deepEqual(enqueueXPost(queueDb, [subscribed], { author: "example", id: "101", text: "release", type: "original" }), { queued: 1 });
   await processQueuedXPost(queueDb, async () => state.getGroups().groups, async () => "发布");
   state.saveGroup({ ...subscribed, xPostSubscription: undefined });
   await emitter.runEmitterSafely();
-  assert.equal(transport.sent.at(-1)?.text, "@example 发布了 X 原创帖\n发布\nhttps://x.com/example/status/100");
+  assert.equal(transport.sent.at(-1)?.text, "示例账号 发布了 X 原创帖\n发布");
   assert.deepEqual(queueDb.db.prepare("SELECT status FROM outbox WHERE kind = 'x_original_post' ORDER BY id").all()
     .map(row => row.status), ["sent", "cancelled"]);
 
@@ -787,7 +787,7 @@ test("natural X lookups and account supplements use the dedicated QQ reply path"
   const unavailable = "X 查询暂时不可用，请稍后再试。";
   bot.setXPostLookup(new Set([GROUP_ID]), { async lookup(account) {
     calls.push(account);
-    return account === "thsottiaux" ? "最新原创帖\nhttps://x.com/thsottiaux/status/1" : unavailable;
+    return account === "thsottiaux" ? "Tibo 最新原创帖\n译文" : unavailable;
   } });
   const ingress = new IngressApp({ botQq: BOT_QQ, dataDir, metricsDir: path.join(dataDir, "shared", "metrics") }, napcat);
   const worker = new WorkerApp({
@@ -810,7 +810,7 @@ test("natural X lookups and account supplements use the dedicated QQ reply path"
   };
   send(811, "能查一下Tibo的最新推文吗");
   await waitFor(() => napcat.sent.length === 1);
-  assert.match(napcat.sent[0]!.text, /https:\/\/x\.com\/thsottiaux\/status\/1$/);
+  assert.equal(napcat.sent[0]!.text, "Tibo 最新原创帖\n译文");
 
   send(812, "请查一下某个博主的最新推文");
   await waitFor(() => napcat.sent.length === 2);

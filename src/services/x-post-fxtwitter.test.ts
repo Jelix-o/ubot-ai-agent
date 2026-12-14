@@ -14,8 +14,8 @@ test("FxTwitter checks ownership and detail classification, and shares Webhook d
     groupId: "test", enabled: true, botMuted: false, xPostSubscription: author, xPostIncludeRepliesAndQuotes: true,
   } as GroupBotConfig;
   const status = (id: string, overrides = {}) => ({
-    type: "status", id, author: { screen_name: author }, created_timestamp: now / 1000 - 20,
-    text: "Post text", replying_to: null, reposted_by: null, ...overrides,
+    type: "status", id, author: { screen_name: author, name: "Example Account" }, created_timestamp: now / 1000 - 20,
+    text: "Post text https://t.co/source", replying_to: null, reposted_by: null, ...overrides,
   });
   const originals = [
     status("100"), status("101"), status("102", { created_timestamp: now / 1000 - 120 }),
@@ -39,10 +39,12 @@ test("FxTwitter checks ownership and detail classification, and shares Webhook d
   assert.deepEqual(fetched.sort(), ["100", "105"]);
   assert.deepEqual(await backup.poll(now), { reads: 2, queued: 0 });
   assert.deepEqual(fetched.sort(), ["100", "105"]);
-  for (let i = 0; i < 3; i += 1) await processQueuedXPost(db, async () => [group], async () => "译文", now);
+  for (let i = 0; i < 3; i += 1) await processQueuedXPost(db, async () => [group], async () => "译文 https://x.com/example/status/100", now);
   const messages = db.db.prepare("SELECT text FROM outbox ORDER BY id").all().map(row => String(row.text));
-  assert.ok(messages.some(text => text.includes("引用帖") && text.endsWith("/status/90")));
-  assert.ok(messages.some(text => text.includes("回复") && text.endsWith("/status/89")));
+  assert.ok(messages.includes("@example 发布了 X 原创帖\n译文"));
+  assert.ok(messages.includes("Example Account 发布了 X 引用帖\n译文"));
+  assert.ok(messages.includes("Example Account 发布了 X 回复\n译文"));
+  assert.ok(messages.every(text => !/(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu.test(text)));
 });
 
 test("Tibo archive supplies canonical candidates during a partial timeline outage", async t => {

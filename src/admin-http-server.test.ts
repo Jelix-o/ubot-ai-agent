@@ -455,7 +455,7 @@ test("TwitterAPIs Webhook verifies signatures, filters post types by group and d
   assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 0);
 
   const tweet = {
-    id: "1899999999999999999", author: { username: account }, text: "测试 [CQ:at,qq=all]",
+    id: "1899999999999999999", author: { username: account, name: "示例账号" }, text: "测试 https://t.co/source [CQ:at,qq=all]",
     is_reply: false, is_quote: false, is_retweet: false,
   };
   const event = { event: "tweet.created", handle: account, tweet };
@@ -473,7 +473,7 @@ test("TwitterAPIs Webhook verifies signatures, filters post types by group and d
   }
   assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 2 });
   assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 0, "the webhook returns before translation");
-  const translate = async () => "中文译文 [CQ:at,qq=all]";
+  const translate = async () => "中文译文 https://x.com/example/status/translated [CQ:at,qq=all]";
   await processQueuedXPost(db, async () => repository.getGroups().groups, translate);
   assert.equal((await configure("100200", { xPostSubscription: null })).status, 200);
   assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 0, duplicate: true });
@@ -486,8 +486,8 @@ test("TwitterAPIs Webhook verifies signatures, filters post types by group and d
   const rows = db.db.prepare("SELECT group_id, text FROM outbox").all();
   assert.deepEqual(rows.map(row => row.group_id).sort(), ["100200", "67890", "67890"]);
   assert.equal(rows.filter(row => String(row.text).includes("中文译文 &#91;CQ:at,qq=all&#93;")).length, 2);
-  assert.ok(rows.some(row => String(row.text).includes("中文翻译暂不可用") && !String(row.text).includes("untranslated")));
-  assert.ok(rows.some(row => String(row.text).endsWith("https://x.com/example/status/" + tweet.id)));
+  assert.ok(rows.some(row => String(row.text).includes("示例账号 发布了 X 原创帖\n测试 &#91;CQ:at,qq=all&#93;")));
+  assert.ok(rows.every(row => !/(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu.test(String(row.text))));
 
   assert.equal((await configure("67890", { xPostIncludeRepliesAndQuotes: true })).status, 200);
   assert.equal((await configure("100200", { xPostSubscription: account })).status, 200);
@@ -501,8 +501,8 @@ test("TwitterAPIs Webhook verifies signatures, filters post types by group and d
   }
   const expanded = db.db.prepare("SELECT o.group_id, o.text, x.post_type FROM outbox o JOIN x_post_outbox x ON o.id = x.outbox_id WHERE x.post_type != 'original' ORDER BY o.id").all();
   assert.deepEqual(expanded.map(row => [row.group_id, row.post_type]), [["67890", "reply"], ["67890", "quote"]]);
-  assert.match(String(expanded[0]?.text), /X 回复[\s\S]*上文 https:\/\/x\.com\/i\/web\/status\/96$/);
-  assert.match(String(expanded[1]?.text), /X 引用帖[\s\S]*上文 https:\/\/x\.com\/i\/web\/status\/97$/);
+  assert.equal(String(expanded[0]?.text), "示例账号 发布了 X 回复\n中文译文 &#91;CQ:at,qq=all&#93;");
+  assert.equal(String(expanded[1]?.text), "示例账号 发布了 X 引用帖\n中文译文 &#91;CQ:at,qq=all&#93;");
 });
 
 function createStartupOnlyServer(port: number, ensureInitialized: () => Promise<void>): AdminHttpServer {

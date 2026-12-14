@@ -78,11 +78,11 @@ npm run dev
 
 在 [TwitterAPIs](https://www.twitterapis.com/twitter-monitoring) 使用免费名额绑定一个公开 X 账号，将签名 Webhook 指向后台 HTTPS 地址的 `/api/integrations/x-posts`。把该账号和创建 Webhook 时返回的签名密钥分别存入服务器持久化环境配置的 `UBOT_X_POST_ACCOUNT` 和 `UBOT_TWITTERAPIS_WEBHOOK_SECRET`，然后重启后台。创建监控时只绑定使用的 Webhook，避免把同一账号的帖子推给其他回调。
 
-先触发服务商的测试回调，再到「群配置 → 能力 → X 帖子订阅」为试验群开启订阅。默认推送原创帖。启用「同时推送引用和回复」后，检查服务商当前监听的 `include_replies` 为 `true`。机器人会发送简体中文译文、帖子链接，以及可识别的引用或回复上文。翻译重试后仍不可用时，发送中文提示和帖子链接。
+先触发服务商的测试回调，再到「群配置 → 能力 → X 帖子订阅」为试验群开启订阅。默认推送原创帖。启用「同时推送引用和回复」后，检查服务商当前监听的 `include_replies` 为 `true`。机器人优先用 X 资料显示名发送标题和简体中文译文。为避免 QQ 群链接风控，推送不发送帖子链接或引用、回复上文链接，也会移除正文中的网址。翻译重试后仍不可用时，直接发送去链接原文。
 
 在后台持久化环境中设置 `UBOT_X_POST_FXTWITTER_BACKUP=true` 可启用免费的 [FxTwitter 公共时间线](https://api.fxtwitter.com/2/openapi.json) 兜底。每五分钟检查 `UBOT_X_POST_ACCOUNT` 从首次启用后发布的原创、引用和回复，与 Webhook 共用去重记录。Tibo 时间线部分不可用时，也从 [Codex Reset News](https://www.codexreset-news.com/developers?lang=en) 的公开存档查找待核对的帖子。推送取决于公开来源的可用性及覆盖范围。
 
-在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`、`能查一下 @<X_HANDLE> 的最新推文吗？` 或 `Tibo最新推文`。也可以用 X 主页链接指定账号。机器人询问账号时，可在两分钟内引用提示并补上用户名或主页链接。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
+在 Worker 的持久化环境中设置 `UBOT_TWITTERAPIS_API_KEY` 和 `UBOT_X_POST_LOOKUP_GROUP_IDS`，后者接受逗号分隔的群号。重启 Worker 后，可在指定群真实 @ 机器人并输入 `查 @<X_HANDLE> 最新推文`、`能查一下 @<X_HANDLE> 的最新推文吗？` 或 `Tibo最新推文`。也可以用 X 主页链接指定账号。机器人询问账号时，可在两分钟内引用提示并补上用户名或主页链接。主动查帖同样仅返回显示名和译文或原文，不发送链接或时间行。主动查帖使用公开时间线读取额度，密钥通过服务器秘密配置保存。
 
 <a id="commands"></a>
 ## 群聊指令
@@ -460,6 +460,10 @@ Gemini 已退役，不接收新密钥；旧凭据必须在发行方吊销并撤�
 ## 本版更新
 
 <!-- release-notes:start -->
+### v4.5.28
+
+- X 监听和查帖改为无链接的精简文本，显示账号资料名，并在翻译不可用时发送去链接原文。
+
 ### v4.5.26
 
 - 群内查 X 最新原创帖支持自然问法、主页链接和引用回复补充账号。
