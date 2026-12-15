@@ -9,6 +9,7 @@ import { AiService as OpenAiService, ImageIntentClassificationError } from "./ai
 import { ConfiguredAiService, ConfiguredModelUnavailableError, type RuntimeAiService } from "./configured-ai-service.js";
 import { ImageIntentRouterError, type ImageIntentRouterInput } from "./image-intent-router-plugin.js";
 import { SystemSettingsStore } from "./system-settings-store.js";
+import { X_POST_TRANSLATION_MODEL_ID } from "./x-post-relay.js";
 
 class FakeRuntimeAiService implements RuntimeAiService {
   healthCalls = 0;
@@ -16,6 +17,7 @@ class FakeRuntimeAiService implements RuntimeAiService {
   summaryCalls = 0;
   staticHtmlCalls = 0;
   imageIntentCalls = 0;
+  translationCalls = 0;
 
   constructor(
     private readonly health: AiHealthStatus,
@@ -64,6 +66,11 @@ class FakeRuntimeAiService implements RuntimeAiService {
   async generateChatPeriodSummary(): ReturnType<RuntimeAiService["generateChatPeriodSummary"]> {
     this.summaryCalls += 1;
     return "summary";
+  }
+
+  async translatePublicPost(): Promise<string> {
+    this.translationCalls += 1;
+    return "译文";
   }
 
   async classifyImageIntent(_input: ImageIntentRouterInput) {
@@ -342,6 +349,73 @@ test("strict selected model binding never falls back to another reply model", as
     (error: unknown) => error instanceof ConfiguredModelUnavailableError && error.message === "configured_model_unavailable:ds",
   );
   assert.equal(fallback.staticHtmlCalls, 0);
+});
+
+test("strict X post translation uses DS even when other reply and summary models are selected", async (t) => {
+  const store = await createSettingsStore(t);
+  const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));
+  const created: string[] = [];
+  await store.update({
+    models: [
+      model({ id: "reply", model: "reply-model" }),
+      model({ id: "summary", model: "summary-model", purpose: "summary" }),
+      model({ id: X_POST_TRANSLATION_MODEL_ID, model: "deepseek-flash" }),
+    ],
+    selectedModelIds: { reply: "reply", summary: "summary" },
+  });
+  const service = new ConfiguredAiService(fallback, store, "reply", configured => {
+    created.push(`${configured.id}:${configured.purpose}:${configured.model}`);
+    return new FakeRuntimeAiService(makeHealth(configured.model, configured.baseUrl));
+  }, X_POST_TRANSLATION_MODEL_ID, undefined, true);
+
+  assert.equal(await service.translatePublicPost("仅翻译公开帖正文", "Hello", AbortSignal.timeout(1_000)), "译文");
+  assert.deepEqual(created, ["ds:reply:deepseek-flash"]);
+  assert.equal(fallback.translationCalls, 0);
+});
+
+test("strict X post translation does not fall back when DS is unavailable", async (t) => {
+  const store = await createSettingsStore(t);
+  const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));
+  let factoryCalls = 0;
+  await store.update({
+    models: [
+      model({ id: "reply", model: "reply-model" }),
+      model({ id: "summary", model: "summary-model", purpose: "summary" }),
+    ],
+    selectedModelIds: { reply: "reply", summary: "summary" },
+  });
+  const service = new ConfiguredAiService(fallback, store, "reply", () => {
+    factoryCalls += 1;
+    return fallback;
+  }, X_POST_TRANSLATION_MODEL_ID, undefined, true);
+
+  await assert.rejects(
+    service.translatePublicPost("仅翻译公开帖正文", "Hello", AbortSignal.timeout(1_000)),
+    (error: unknown) => error instanceof ConfiguredModelUnavailableError && error.message === "configured_model_unavailable:ds",
+  );
+  assert.equal(factoryCalls, 0);
+  assert.equal(fallback.translationCalls, 0);
+});
+
+test("strict X post translation does not fall back when the DS provider cannot be constructed", async (t) => {
+  const store = await createSettingsStore(t);
+  const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));
+  await store.update({
+    models: [
+      model({ id: X_POST_TRANSLATION_MODEL_ID, model: "deepseek-flash" }),
+      model({ id: "reply", model: "reply-model" }),
+    ],
+    selectedModelIds: { reply: "reply" },
+  });
+  const service = new ConfiguredAiService(fallback, store, "reply", () => {
+    throw new Error("ds_provider_unavailable");
+  }, X_POST_TRANSLATION_MODEL_ID, undefined, true);
+
+  await assert.rejects(
+    service.translatePublicPost("仅翻译公开帖正文", "Hello", AbortSignal.timeout(1_000)),
+    /ds_provider_unavailable/,
+  );
+  assert.equal(fallback.translationCalls, 0);
 });
 
 test("image intent may bind an existing reply model with independent request settings and no fallback", async t => {

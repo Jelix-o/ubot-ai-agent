@@ -5,7 +5,7 @@ import { logError, logInfo } from "./logger.js";
 import { AdminHttpServer } from "./admin-http-server.js";
 import { IngressReadApiClient } from "./ingress-read-api.js";
 import { GroupConfigService } from "./services/group-config-service.js";
-import { normalizeXHandle, processQueuedXPost, X_POST_TRANSLATION_INSTRUCTION } from "./services/x-post-relay.js";
+import { normalizeXHandle, processQueuedXPost, X_POST_TRANSLATION_INSTRUCTION, X_POST_TRANSLATION_MODEL_ID } from "./services/x-post-relay.js";
 import { FxTwitterPostBackup } from "./services/x-post-fxtwitter.js";
 import { GroupConfigSqliteShadowRepository } from "./services/group-config-sqlite-shadow-repository.js";
 import { GroupMemoryStore } from "./services/group-memory-store.js";
@@ -81,6 +81,19 @@ export async function main(): Promise<void> {
     new AiService(config.openAiBaseUrl, config.openAiApiKey, config.openAiModel),
     systemSettingsStore, "reply", undefined, undefined, capabilityPolicy,
   );
+  // Keep X relay translation independent from the background reply/summary
+  // selection. The strict selected binding makes a DS failure surface to the
+  // relay, which then sends the sanitized source text instead of using a
+  // different model.
+  const xPostTranslationAi = new ConfiguredAiService(
+    backgroundAi,
+    systemSettingsStore,
+    "reply",
+    undefined,
+    X_POST_TRANSLATION_MODEL_ID,
+    capabilityPolicy,
+    true,
+  );
   const scheduledReminderService = new ScheduledReminderService(
     new ScheduledReminderStore(config.scheduledReminderStorePath, v3State), backgroundAi,
   );
@@ -144,7 +157,7 @@ export async function main(): Promise<void> {
     if (translationWork) return;
     translationWork = processQueuedXPost(
       sharedDb, () => groupConfigService.getAll(),
-      (text, signal) => backgroundAi.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
+      (text, signal) => xPostTranslationAi.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
     ).then(() => undefined).catch(() => {
       logError("Could not process a queued X post.");
     }).finally(() => { translationWork = undefined; });

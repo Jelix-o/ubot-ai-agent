@@ -10,6 +10,8 @@ const POST_TYPE_FLAGS = ["is_reply", "is_quote", "is_retweet"] as const;
 const MAX_TRANSLATION_ATTEMPTS = 2;
 const TRANSLATION_LEASE_MS = 30_000;
 const TRANSLATION_TIMEOUT_MS = 8_000;
+// X 帖翻译只使用持久化配置中专门维护的 DeepSeek 模型，不参与常规回复的选模或降级。
+export const X_POST_TRANSLATION_MODEL_ID = "ds";
 export const X_POST_TRANSLATION_INSTRUCTION = [
   "将用户提供的公开帖子正文译成自然、准确的简体中文。只返回译文。",
   "保留人名、产品名、数字和时区。删除所有网址和链接，不要输出 URL。不要改动时间含义或补充事实。",

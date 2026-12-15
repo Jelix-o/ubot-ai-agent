@@ -479,7 +479,7 @@ test("TwitterAPIs Webhook verifies signatures, filters post types by group and d
   assert.deepEqual(await (await submit(event)).json(), { ok: true, queued: 0, duplicate: true });
   assert.deepEqual(await (await submit({ ...event, tweet: { ...tweet, id: "1899999999999999998" } })).json(), { ok: true, queued: 1 });
   const now = Date.now();
-  const failedTranslation = async () => "untranslated";
+  const failedTranslation = async () => { throw new Error("ds_unavailable"); };
   await processQueuedXPost(db, async () => repository.getGroups().groups, failedTranslation, now);
   assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox").get()?.n, 2);
   await processQueuedXPost(db, async () => repository.getGroups().groups, failedTranslation, now + 30_000);

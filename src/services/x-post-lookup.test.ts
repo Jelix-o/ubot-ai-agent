@@ -80,6 +80,18 @@ test("X lookup falls back to the link-free source text when translation is unava
   assert.doesNotMatch(result, /(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu);
 });
 
+test("X lookup sends the link-free source text when the DS translator throws", async () => {
+  const post = {
+    id: "88", created_at: "2026-12-04T05:30:00Z", text: "Original https://t.co/source",
+    author: { username: "thsottiaux", name: "Tibo" }, is_reply: false, is_quote: false, is_retweet: false,
+  };
+  const service = new XPostLookupService("test-key", async () => { throw new Error("ds_unavailable"); },
+    async () => Response.json({ tweets: [post] }));
+  const result = await service.lookup("thsottiaux");
+  assert.equal(result, "Tibo 最新原创帖\nOriginal");
+  assert.doesNotMatch(result, /(?:https?:\/\/|www\.|(?:x|twitter)\.com\/|t\.co\/)/iu);
+});
+
 test("X lookup distinguishes provider credit exhaustion", async () => {
   const service = new XPostLookupService("test-key", async () => { throw new Error("unexpected translation"); },
     async () => new Response(null, { status: 402 }));

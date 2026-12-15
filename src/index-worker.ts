@@ -15,7 +15,7 @@ import { GroupInteractionService } from "./services/group-interaction-service.js
 import { ModelTelemetryStore, setModelTelemetryStore, withModelOperation } from "./services/model-telemetry.js";
 import { BtSearchService } from "./services/bt-search-service.js";
 import { XPostLookupService } from "./services/x-post-lookup.js";
-import { X_POST_TRANSLATION_INSTRUCTION } from "./services/x-post-relay.js";
+import { X_POST_TRANSLATION_INSTRUCTION, X_POST_TRANSLATION_MODEL_ID } from "./services/x-post-relay.js";
 import { loadConfig } from "./config.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1840,6 +1840,18 @@ async function buildBotApp(
     undefined,
     capabilityPolicy,
   );
+  // X lookup translation must never borrow the group reply model or a model
+  // fallback. When DS is unavailable, XPostLookupService returns the
+  // link-free source text.
+  const xPostTranslationAi = new ConfiguredAiService(
+    runtimeReplyAiService,
+    systemSettingsStore,
+    "reply",
+    undefined,
+    X_POST_TRANSLATION_MODEL_ID,
+    capabilityPolicy,
+    true,
+  );
   // The image router is deliberately a separate, selected-only runtime. It
   // cannot borrow the ordinary reply model when no low-cost tool-capable
   // classifier is configured.
@@ -2005,7 +2017,7 @@ async function buildBotApp(
   if (v3State && xPostLookupGroups.size) {
     const apiKey = process.env.UBOT_TWITTERAPIS_API_KEY?.trim();
     botApp.setXPostLookup(xPostLookupGroups, apiKey ? new XPostLookupService(apiKey,
-      (text, signal) => runtimeReplyAiService.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
+      (text, signal) => xPostTranslationAi.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
     ) : undefined);
   }
   const chatRanking = new ChatRankingService(new DailyReportStore(config.dailyReportStorePath, v3State), path.join(dataDir, "group-statistics"), v3State);
