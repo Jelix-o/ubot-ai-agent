@@ -59,17 +59,32 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 export type XPostType = "original" | "quote" | "reply";
 
-export interface XPost {
+export interface XPostSource {
   author: string;
   authorDisplayName?: string;
   id: string;
   text: string;
+}
+
+export interface XPost extends XPostSource {
   type: XPostType;
   relatedId?: string;
+  related?: XPostSource;
 }
 
 function readPostId(value: unknown): string | undefined {
   return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) ? value : undefined;
+}
+
+// Only read the direct parent. Neither nested quotes nor conversation roots
+// should be attributed to the author of the post being answered.
+export function readXPostSource(value: unknown, expectedId: string | undefined): XPostSource | undefined {
+  const post = asRecord(value);
+  const profile = asRecord(post?.author);
+  const author = normalizeXHandle(profile?.username ?? profile?.screen_name);
+  if (!post || !expectedId || readPostId(post.id) !== expectedId || !author || typeof post.text !== "string") return;
+  const text = stripXPostLinks(post.text).slice(0, 2000);
+  if (text) return { id: expectedId, author, authorDisplayName: normalizeXDisplayName(profile?.name), text };
 }
 
 export function readTwitterApisPost(event: Record<string, unknown>, account: string): XPost | undefined {
@@ -88,13 +103,16 @@ export function readTwitterApisTweet(value: unknown, account: string): XPost | u
   }
   const isReply = tweet.is_reply || Boolean(tweet.in_reply_to_status_id);
   const isQuote = tweet.is_quote || Boolean(tweet.quoted_tweet);
+  const parent = asRecord(isReply ? tweet.in_reply_to_tweet ?? tweet.replied_to_tweet : tweet.quoted_tweet);
+  const relatedId = readPostId(isReply ? tweet.in_reply_to_status_id : tweet.quoted_status_id) ?? readPostId(parent?.id);
   return {
     author: account,
     authorDisplayName: normalizeXDisplayName(author?.name),
     id,
     text: typeof tweet.text === "string" ? tweet.text.trim().slice(0, 2000) : "",
     type: isReply ? "reply" : isQuote ? "quote" : "original",
-    relatedId: isReply ? readPostId(tweet.in_reply_to_status_id) : readPostId(asRecord(tweet.quoted_tweet)?.id),
+    relatedId,
+    related: readXPostSource(parent, relatedId),
   };
 }
 
@@ -117,9 +135,13 @@ export function enqueueXPost(
     if (!accepted.changes) return { queued: 0, duplicate: true };
     const groupIds = [...new Set(groups.filter(group => groupReceivesXPosts(group, post.author, post.type)).map(group => group.groupId))];
     if (groupIds.length > 0) {
+      const parent = post.type !== "original" && post.relatedId !== post.id && post.related?.id === post.relatedId
+        ? post.related : undefined;
       db.db.prepare(
-        "INSERT INTO x_post_translations (tweet_id, author, author_display_name, body, groups_json, next_attempt_at, post_type, related_tweet_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run(post.id, post.author, post.authorDisplayName ?? null, post.text, JSON.stringify(groupIds), now, post.type, post.relatedId ?? null);
+        `INSERT INTO x_post_translations (tweet_id, author, author_display_name, body, groups_json, next_attempt_at,
+          post_type, related_tweet_id, related_author, related_display_name, related_body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(post.id, post.author, post.authorDisplayName ?? null, post.text, JSON.stringify(groupIds), now, post.type,
+        post.relatedId ?? null, parent?.author ?? null, parent?.authorDisplayName ?? null, parent?.text ?? null);
     }
     return { queued: groupIds.length };
   });
@@ -134,6 +156,11 @@ interface TranslationJob {
   attempts: number;
   post_type: XPostType;
   related_tweet_id: string | null;
+  related_author: string | null;
+  related_display_name: string | null;
+  related_body: string | null;
+  related_translation: string | null;
+  body_translation: string | null;
 }
 
 export async function processQueuedXPost(
@@ -141,10 +168,11 @@ export async function processQueuedXPost(
   getGroups: () => Promise<GroupBotConfig[]>,
   translate: (text: string, signal: AbortSignal) => Promise<string>,
   now = Date.now(),
+  readRelated?: (id: string) => Promise<XPostSource | undefined>,
 ): Promise<boolean> {
   const job = db.withImmediateTransaction(() => {
     const next = db.db.prepare(
-      "SELECT tweet_id, author, author_display_name, body, groups_json, attempts, post_type, related_tweet_id FROM x_post_translations WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 1",
+      "SELECT * FROM x_post_translations WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 1",
     ).get(now) as unknown as TranslationJob | undefined;
     if (!next) return undefined;
     next.attempts += 1;
@@ -155,28 +183,53 @@ export async function processQueuedXPost(
   if (!job) return false;
 
   const subscribed = new Set<string>(JSON.parse(job.groups_json));
-  const hasBody = Boolean(job.body.trim());
-  let translation = "";
-  if (hasBody && job.attempts <= MAX_TRANSLATION_ATTEMPTS) {
+  if (job.attempts <= MAX_TRANSLATION_ATTEMPTS) {
     const groups = await getGroups();
     if (!groups.some(group => subscribed.has(group.groupId) && groupReceivesXPosts(group, job.author, job.post_type))) {
       db.db.prepare("DELETE FROM x_post_translations WHERE tweet_id = ? AND attempts = ?").run(job.tweet_id, job.attempts);
       return true;
     }
-    try {
-      translation = await translateXPost(job.body, translate);
-    } catch {
-      // The next claimed attempt retries this durable job.
+    const id = readPostId(job.related_tweet_id);
+    if (readRelated && job.post_type !== "original" && !job.related_body && id && id !== job.tweet_id) {
+      try {
+        const parent = await readRelated(id);
+        if (parent?.id === id) {
+          job.related_body = parent.text;
+          job.related_author = parent.author;
+          job.related_display_name = parent.authorDisplayName ?? null;
+        }
+      } catch {
+        // An inaccessible parent must not block the subscribed post.
+      }
     }
-    if (!translation && job.attempts < MAX_TRANSLATION_ATTEMPTS) return true;
+    const body = stripXPostLinks(job.body);
+    const parentBody = job.related_body ?? "";
+    const translatePart = async (source: string, saved: string | null) =>
+      saved || (source ? await translateXPost(source, translate).catch(() => "") : "");
+    [job.body_translation, job.related_translation] = await Promise.all([
+      translatePart(body, job.body_translation), translatePart(parentBody, job.related_translation),
+    ]);
+    if (job.attempts < MAX_TRANSLATION_ATTEMPTS &&
+        ((body && !job.body_translation) || (parentBody && !job.related_translation))) {
+      db.db.prepare(`UPDATE x_post_translations SET related_author = ?, related_display_name = ?,
+        related_body = ?, related_translation = ?, body_translation = ? WHERE tweet_id = ? AND attempts = ?`)
+        .run(job.related_author, job.related_display_name, job.related_body, job.related_translation,
+          job.body_translation, job.tweet_id, job.attempts);
+      return true;
+    }
   }
 
   const groups = await getGroups();
   const label: Record<XPostType, string> = { original: "原创帖", quote: "引用帖", reply: "回复" };
-  const text = [
-    formatXPostAuthor(job.author_display_name, job.author) + " 发布了 X " + label[job.post_type],
-    formatXPostContent(translation, job.body),
-  ].filter(Boolean).join("\n");
+  const author = formatXPostAuthor(job.author_display_name, job.author);
+  const header = author + " 发布了 X " + label[job.post_type];
+  const body = formatXPostContent(job.body_translation ?? "", job.body);
+  const context = formatXPostContent(job.related_translation ?? "", job.related_body ?? "");
+  const text = context && job.related_author && job.post_type !== "original" ? [
+    header,
+    "💬 " + formatXPostAuthor(job.related_display_name, job.related_author) + " 的原帖\n" + context,
+    body && "↪ " + author + (job.post_type === "reply" ? " 回复" : " 引用") + "\n" + body,
+  ].filter(Boolean).join("\n\n") : [header, body].filter(Boolean).join("\n");
   db.withImmediateTransaction(() => {
     // Fence a worker that resumes after another process has reclaimed the job.
     const removed = db.db.prepare("DELETE FROM x_post_translations WHERE tweet_id = ? AND attempts = ?")

@@ -1,3 +1,4 @@
+import { selectHistoryEvidence, type HistoryQuery } from "./chat-history-evidence.js";
 import type { SharedDb } from "../shared/sqlite.js";
 import type { AmbientGroupContextMessage, RecentGroupEvidenceMessage } from "../types.js";
 
@@ -20,6 +21,10 @@ export interface AmbientGroupContextQuery {
 
 export class RecentGroupEvidenceService {
   constructor(private readonly sharedDb: SharedDb) {}
+
+  history(query: HistoryQuery) {
+    return selectHistoryEvidence(this.sharedDb, query);
+  }
 
   list(query: RecentGroupEvidenceQuery): RecentGroupEvidenceMessage[] {
     return this.sharedDb.listRecentGroupEvidence(query)

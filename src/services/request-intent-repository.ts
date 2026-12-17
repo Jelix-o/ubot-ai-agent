@@ -1,3 +1,4 @@
+import { validAskedFields, type AskedFields } from "./task-clarification.js";
 import { randomUUID } from "node:crypto";
 import type { SharedDb, IngressMessageRow } from "../shared/sqlite.js";
 import { isImageCritiqueRequest } from "./member-evaluation-request.js";
@@ -15,7 +16,7 @@ export class RequestIntentRepository {
     let result: RequestUnderstanding | undefined;
     try {
       const value = row.result_json ? JSON.parse(row.result_json) : undefined;
-      if (value && REQUEST_ACTIONS.includes(value.action) && ["new", "follow_up", "supplement"].includes(value.relation) &&
+      if (value && (value.action !== "chat_history_qa" || value.modelId === "host") && REQUEST_ACTIONS.includes(value.action) && ["new", "follow_up", "supplement"].includes(value.relation) &&
           Array.isArray(value.sourceRowIds) && value.sourceRowIds.length <= 12 && value.sourceRowIds.every(Number.isSafeInteger) &&
           Array.isArray(value.missingFields) && value.missingFields.every((field: unknown) => REQUEST_MISSING_FIELDS.includes(field as never)) &&
           (value.mediaSourceRowId === undefined || Number.isSafeInteger(value.mediaSourceRowId)) &&
@@ -25,7 +26,8 @@ export class RequestIntentRepository {
             typeof value.memberEvaluationTargetUserId === "string" && /^\d+$/u.test(value.memberEvaluationTargetUserId))) &&
           typeof value.modelId === "string" && typeof value.model === "string") {
         const mediaSourceRowIds = requestMediaSourceRowIds(value);
-        const normalized = { ...value } as RequestUnderstanding;
+        const { asked, ...route } = value;
+        const normalized = route as RequestUnderstanding;
         if (mediaSourceRowIds.length) {
           normalized.mediaSourceRowIds = mediaSourceRowIds;
           normalized.mediaSourceRowId = mediaSourceRowIds[0];
@@ -54,12 +56,17 @@ export class RequestIntentRepository {
       // before that wait to authorize a lease that has since expired.
       const completedAt = now ?? Date.now();
       const source = this.shared.db.prepare("SELECT text FROM messages WHERE id=?").get(sourceRowId) as { text: string } | undefined;
-      if (result.action !== "member_evaluation" && !source?.text.trim() && result.sourceRowIds.some(id => id !== sourceRowId && this.shared.db.prepare("SELECT 1 FROM request_intent_evidence WHERE evidence_row_id=? AND source_row_id<>?").get(id, sourceRowId))) {
+      // A live image wait owns the earlier evidence even if another supplement already used it.
+      const imageContinuation = result.continuesPending && ["edit", "avatar_edit", "generate"].includes(result.action) &&
+        this.shared.db.prepare(`SELECT 1 FROM request_intent_pending p JOIN messages m
+          ON m.group_id=p.group_id AND m.user_id=p.user_id
+          WHERE m.id=? AND p.source_row_id<m.id AND p.expires_at>?`).get(sourceRowId, completedAt);
+      if (!imageContinuation && result.action !== "member_evaluation" && result.action !== "chat_history_qa" && !source?.text.trim() && result.sourceRowIds.some(id => id !== sourceRowId && this.shared.db.prepare("SELECT 1 FROM request_intent_evidence WHERE evidence_row_id=? AND source_row_id<>?").get(id, sourceRowId))) {
         result = { action: "chat", relation: "new", sourceRowIds: [sourceRowId], missingFields: [], modelId: "host", model: "host" };
       }
       const changed = Number(this.shared.db.prepare("UPDATE request_intent_routes SET status='classified',result_json=?,lease_token=NULL,lease_expires_at=NULL,updated_at=? WHERE source_row_id=? AND status='classifying' AND lease_token=? AND lease_expires_at>?")
         .run(JSON.stringify(result), completedAt, sourceRowId, token, completedAt).changes) === 1;
-      if (changed && !result.missingFields.length && result.action !== "clarify" && result.action !== "member_evaluation") this.consume(sourceRowId, result.sourceRowIds);
+      if (changed && !imageContinuation && !result.missingFields.length && result.action !== "clarify" && result.action !== "member_evaluation" && result.action !== "chat_history_qa") this.consume(sourceRowId, result.sourceRowIds);
       this.shared.db.exec("COMMIT");
       return changed;
     } catch (error) { this.shared.db.exec("ROLLBACK"); throw error; }
@@ -122,6 +129,28 @@ export class RequestIntentRepository {
     }
     return result.reverse();
   }
+  asked(sourceRowId: number): AskedFields {
+    const row = this.shared.db.prepare("SELECT json_extract(result_json,'$.asked') AS asked FROM request_intent_routes WHERE source_row_id=? AND json_valid(result_json)").get(sourceRowId);
+    const value = typeof row?.asked === "string" && row.asked.startsWith("{") ? JSON.parse(row.asked) : undefined;
+    return validAskedFields(value) ? value : {};
+  }
+
+  recordAsked(sourceRowId: number, asked: AskedFields): void {
+    this.shared.db.prepare("UPDATE request_intent_routes SET result_json=json_patch(result_json,?) WHERE source_row_id=? AND status='classified'")
+      .run(JSON.stringify({ asked }), sourceRowId);
+  }
+
+  reconcileImageFields(sourceRowId: number, missingFields: RequestUnderstanding["missingFields"]): void {
+    this.shared.db.prepare("UPDATE request_intent_routes SET result_json=json_patch(result_json,?) WHERE source_row_id=? AND status='classified'")
+      .run(JSON.stringify({ missingFields }), sourceRowId);
+  }
+
+  recordHistoryOutcome(sourceRowId: number, waiting: boolean): void {
+    this.shared.db.prepare(`UPDATE request_intent_routes SET result_json=json_patch(result_json, ?)
+      WHERE source_row_id=? AND execution_status='running' AND json_extract(result_json,'$.action')='chat_history_qa'`)
+      .run(JSON.stringify({ missingFields: waiting ? ["target"] : [] }), sourceRowId);
+  }
+
   recordMemberEvaluationOutcome(sourceRowId: number, outcome?: "waiting" | { targetUserId: string }): void {
     this.shared.db.prepare(`UPDATE request_intent_routes SET result_json=json_patch(result_json, ?)
       WHERE source_row_id=? AND execution_status='running' AND json_extract(result_json,'$.action')='member_evaluation'`)
@@ -166,6 +195,12 @@ export class RequestIntentRepository {
     return row && !this.shared.isRetracted(row.group_id, row.msg_id) ? row : undefined;
   }
 
+  isReplyToRequest(message: IngressMessageRow, sourceRowId: number): boolean {
+    if (!message.reply_to) return true;
+    const source = this.quotedRequestSource(message, message.reply_to);
+    return source?.id === sourceRowId && source.user_id === message.user_id;
+  }
+
   quotedXPostClarification(message: Pick<IngressMessageRow, "id" | "group_id" | "created_at" | "user_id">, replyId: string): IngressMessageRow | undefined {
     const row = this.quotedRequestSource(message, replyId, X_POST_ACCOUNT_PROMPT);
     if (row?.user_id === message.user_id && row.processable === 1 && row.is_bot_msg === 0) return row;
@@ -192,6 +227,7 @@ export class RequestIntentRepository {
   settle(
     groupId: string, userId: string, sourceRowId: number, waiting: boolean, createdAt: number,
     imageWaitAt?: number,
+    continuedSourceId?: number,
   ): boolean {
     if (!waiting) {
       this.shared.db.prepare("DELETE FROM request_intent_pending WHERE group_id=? AND user_id=? AND source_row_id<=?")
@@ -210,8 +246,9 @@ export class RequestIntentRepository {
       return Number(result.changes) === 1;
     }
     const result = this.shared.db.prepare(`INSERT INTO request_intent_pending(group_id,user_id,source_row_id,expires_at)
-      VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO UPDATE SET source_row_id=excluded.source_row_id,expires_at=excluded.expires_at
-      WHERE request_intent_pending.source_row_id<=excluded.source_row_id`).run(groupId, userId, sourceRowId, createdAt + PENDING_REQUEST_TTL_MS);
+      VALUES(?,?,?,?) ON CONFLICT(group_id,user_id) DO UPDATE SET source_row_id=excluded.source_row_id,
+      expires_at=CASE WHEN request_intent_pending.source_row_id=? THEN request_intent_pending.expires_at ELSE excluded.expires_at END
+      WHERE request_intent_pending.source_row_id<=excluded.source_row_id`).run(groupId, userId, sourceRowId, createdAt + PENDING_REQUEST_TTL_MS, continuedSourceId ?? null);
     return Number(result.changes) === 1;
   }
 

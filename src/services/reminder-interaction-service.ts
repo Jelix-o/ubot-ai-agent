@@ -3,10 +3,12 @@ import type { ScheduledReminderTask } from "../types.js";
 import { containsSensitiveCredential } from "./explicit-memory-service.js";
 import { beijingTime } from "./personal-reminder-parser.js";
 import { PersonalReminderService } from "./personal-reminder-service.js";
+import { nextQuestion, type AskedFields } from "./task-clarification.js";
 import { parseReminderDraft, type ReminderFields } from "./reminder-draft.js";
 import type { V3StateRepository } from "./v3-state-repository.js";
 import type { SharedDb, OutboxRow } from "../shared/sqlite.js";
 interface Draft {
+    asked?: AskedFields;
     token: string;
     groupId: string;
     userId: string;
@@ -173,6 +175,11 @@ export class ReminderInteractionService {
                 }
                 const text = input.text.replace(/^(?:改到|改成)\s*/u, "");
                 const parsed = parseReminderDraft(text, input.receivedAt, fields);
+                if (draft && fields.topic && parsed.fields.topic &&
+                    parsed.fields.topic.replace(/[啊呀呢嘛吧。！!]+$/u, "") === fields.topic) {
+                    parsed.fields.topic = fields.topic;
+                    if (parsed.complete) parsed.complete.topic = fields.topic;
+                }
                 if (parsed.fields.topic && containsSensitiveCredential(parsed.fields.topic))
                     throw new Error("invalid_content");
                 if (parsed.complete) {
@@ -191,9 +198,16 @@ export class ReminderInteractionService {
                     this.repo.deleteDocument(TYPE, `${input.groupId}:${input.userId}`);
                 }
                 else {
-                    const next: Draft = { token: randomUUID(), groupId: input.groupId, userId: input.userId, fields: parsed.fields, expiresAt: now + 120000, ...(taskId ? { taskId } : {}) };
+                    const asked = { ...draft?.asked };
+                    const field = parsed.fields.dueAt && Date.parse(parsed.fields.dueAt) > input.receivedAt ? "content" : "time";
+                    const example = field === "time"
+                        ? (parsed.fields.topic ? "提醒内容已记下，还差有效时间，比如“明天上午九点”。" : "请补充时间和提醒内容，比如“明早九点开会”。")
+                        : "时间已记下，请简短说一下要提醒的事，比如“开会”。";
+                    const question = nextQuestion(asked, field, parsed.question!, example);
+                    const next: Draft = { token: draft?.token ?? randomUUID(), groupId: input.groupId, userId: input.userId,
+                        fields: parsed.fields, asked, expiresAt: draft?.expiresAt ?? now + 120000, ...(taskId ? { taskId } : {}) };
                     this.repo.saveDocument(TYPE, `${input.groupId}:${input.userId}`, next, now);
-                    reply(parsed.question + "（两分钟内有效）", { draftToken: next.token });
+                    if (question) reply(question + (draft ? "" : "（两分钟内有效）"), { draftToken: next.token });
                 }
             }
             catch (error) {

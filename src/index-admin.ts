@@ -152,23 +152,27 @@ export async function main(): Promise<void> {
   });
 
   await server.start();
+  const backup = v3State && xPostAccount ? new FxTwitterPostBackup(
+    sharedDb, xPostAccount, fxBackupAccount
+      ? v3State.updateDocument("x-post-fxtwitter", fxBackupAccount, Date.now(),
+        value => Number.isSafeInteger(value) && value > 0 ? value : Date.now())
+      : Date.now(),
+    () => groupConfigService.getAll(),
+  ) : undefined;
   let translationWork: Promise<void> | undefined;
   const translationTimer = v3State && xPostAccount && (xPostSecret || fxBackupAccount) ? setInterval(() => {
     if (translationWork) return;
     translationWork = processQueuedXPost(
       sharedDb, () => groupConfigService.getAll(),
       (text, signal) => xPostTranslationAi.translatePublicPost(X_POST_TRANSLATION_INSTRUCTION, text, signal),
+      Date.now(), backup?.readRelated.bind(backup),
     ).then(() => undefined).catch(() => {
       logError("Could not process a queued X post.");
     }).finally(() => { translationWork = undefined; });
   }, 1000) : undefined;
   let fxBackupWork: Promise<void> | undefined;
   let fxBackupTimer: ReturnType<typeof setInterval> | undefined;
-  if (v3State && fxBackupAccount) {
-    const now = Date.now();
-    const enabledAt = v3State.updateDocument("x-post-fxtwitter", fxBackupAccount, now,
-      value => Number.isSafeInteger(value) && value > 0 ? value : now);
-    const backup = new FxTwitterPostBackup(sharedDb, fxBackupAccount, enabledAt, () => groupConfigService.getAll());
+  if (backup && fxBackupAccount) {
     const poll = () => {
       if (fxBackupWork) return;
       fxBackupWork = backup.poll().then(result => {

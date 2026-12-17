@@ -71,6 +71,23 @@ test("Chinese reminder times preserve content and partial fields, including acro
     assert.equal(bad.fields.topic, "开会");
     assert.equal(parseReminderDraft("九点", now, bad.fields).complete?.topic, "开会");
 });
+test("reminder caps repeated missing time across restart and accepts a later valid time", t => {
+    const f = fixture(t);
+    const send = (text: string, n: number) => new ReminderInteractionService(f.repo).handle({
+        groupId: "10001", userId: "20001", messageId: "repeat-" + n, text,
+        explicit: n === 0, hasAtBot: true, receivedAt: f.base + n * 1000,
+    }, f.base + n * 1000);
+    send("明天提醒我开会", 0);
+    send("开会啊", 1);
+    send("开会啊", 2);
+    assert.equal(f.controls().length, 2);
+    assert.match(JSON.parse(f.last().text).text, /已记下/);
+    send("上午九点", 3);
+    const tasks = new PersonalReminderService(f.repo).list("10001", "20001");
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0]?.topic, "开会");
+});
+
 test("reminder clarification survives restart, binds actual sent prompts, and creates once", t => {
     const f = fixture(t), service = new ReminderInteractionService(f.repo);
     const first = { groupId: "10001", userId: "20001", messageId: "m1", text: "提醒我开会", explicit: true, hasAtBot: false, receivedAt: f.base };

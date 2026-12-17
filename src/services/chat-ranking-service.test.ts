@@ -137,6 +137,14 @@ test("complete-day ranking combines archived and retained counts and gives the c
   await service.send({ ...input, sourceMessageId: "zero-query", days: 1 }, f.transport);
   const zero = f.db.claimOutbox(10, now.getTime())[0]!;
   assert.match(service.textFor(zero, now.getTime()), /发言 0 条，暂无名次[\s\S]*第一 0 次，第二 0 次，第三 0 次/);
+  f.db.ackOutboxDelivery(zero.id, "zero-receipt", now.getTime());
+  f.insert("member-query", "发言总榜查一下成员乙");
+  await service.send({ ...input, sourceMessageId: "member-query", target: { id: "20002", name: "成员乙" } }, f.transport);
+  const member = f.db.claimOutbox(10, now.getTime())[0]!;
+  const other = service.textFor(member, now.getTime());
+  assert.equal(other.split("\n").slice(0, -2).join("\n"), text.split("\n").slice(0, -2).join("\n"));
+  assert.match(other, /成员乙共发言 8 条，总排名第 1。\n成员乙的每日前三.*第一 2 次，第二 2 次，第三 0 次/);
+  f.db.ackOutboxDelivery(member.id, "member-receipt", now.getTime());
   const afterLegacyPurge = cutoff + 86_400_000;
   f.repo.recordMaintenanceRun("v3-retention", {}, afterLegacyPurge + 7 * 86_400_000);
   assert.equal(f.repo.getChatRankingDays("10001", 30, now).coveredStart, "2026-11-27");

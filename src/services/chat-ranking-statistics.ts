@@ -131,9 +131,12 @@ export function chatRankingDaysText(args: {
   userId: string;
   days: number;
   range: V3ChatRankingDays;
+  target?: { id: string; name: string };
   members?: readonly NapcatGroupMember[];
 }): string {
-  const { group, userId, days, range, members } = args;
+  const { group, days, range, members } = args;
+  const userId = args.target?.id ?? args.userId;
+  const subject = args.target?.name ?? "你";
   const lines = [
     `【本群近${days}天发言总榜】`,
     `请求范围 ${range.requestedStart} 至 ${range.endDay}（北京时间）`,
@@ -186,7 +189,7 @@ export function chatRankingDaysText(args: {
     });
   }
   const selfIndex = ranked.findIndex(row => row.user_id === userId);
-  lines.push(selfIndex >= 0 ? `你共发言 ${ranked[selfIndex]!.message_count} 条，总排名第 ${selfIndex + 1}。` : "你在统计范围内发言 0 条，暂无名次。");
-  lines.push(`你的每日前三　第一 ${podium[0]} 次，第二 ${podium[1]} 次，第三 ${podium[2]} 次。`);
+  lines.push(selfIndex >= 0 ? `${subject}共发言 ${ranked[selfIndex]!.message_count} 条，总排名第 ${selfIndex + 1}。` : `${subject}在统计范围内发言 0 条，暂无名次。`);
+  lines.push(`${subject}的每日前三　第一 ${podium[0]} 次，第二 ${podium[1]} 次，第三 ${podium[2]} 次。`);
   return lines.join("\n");
 }

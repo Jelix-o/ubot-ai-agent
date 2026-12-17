@@ -1,7 +1,7 @@
 import { logWarn } from "../logger.js";
 import type { SharedDb } from "../shared/sqlite.js";
 import type { GroupBotConfig } from "../types.js";
-import { enqueueXPost, groupReceivesXPosts, normalizeXDisplayName, normalizeXHandle, type XPost } from "./x-post-relay.js";
+import { enqueueXPost, groupReceivesXPosts, normalizeXDisplayName, normalizeXHandle, readXPostSource, type XPost } from "./x-post-relay.js";
 
 const API = "https://api.fxtwitter.com/2";
 const TIBO_ARCHIVE = "https://www.codexreset-news.com/api/v1/tibo/history?limit=40";
@@ -31,13 +31,15 @@ function readFxPost(status: Record<string, unknown>, author: string, id: string)
   const reply = object(status.replying_to);
   const quote = object(status.quote);
   if (!reply && status.replying_to !== null) return undefined;
+  const relatedId = postId(reply ? reply.status : quote?.id);
   return {
     author,
     authorDisplayName: normalizeXDisplayName(object(status.author)?.name),
     id,
     text: typeof status.text === "string" ? status.text.trim().slice(0, 2000) : "",
     type: reply ? "reply" : quote ? "quote" : "original",
-    relatedId: postId(reply ? reply.status : quote?.id),
+    relatedId,
+    related: readXPostSource(reply ?? quote, relatedId),
   };
 }
 
@@ -52,6 +54,14 @@ export class FxTwitterPostBackup {
     private readonly getGroups: () => Promise<GroupBotConfig[]>,
     private readonly request = fetch,
   ) {}
+
+  async readRelated(id: string) {
+    if (!postId(id) || Date.now() < this.retryAfter) return;
+    const response = await this.read(API + "/status/" + id, AbortSignal.timeout(5_000));
+    const status = object(object(response)?.status);
+    if (status?.type !== "status" || status.reposted_by != null) return;
+    return readXPostSource(status, id);
+  }
 
   async poll(now = Date.now()): Promise<{ reads: number; queued: number }> {
     if (now < this.retryAfter || !(await this.getGroups()).some(group => groupReceivesXPosts(group, this.account))) {

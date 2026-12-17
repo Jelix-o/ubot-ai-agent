@@ -69,6 +69,9 @@ test("X post display-name migration preserves already queued posts", t => {
   const old = new SharedDb(dbPath);
   old.db.exec("DELETE FROM schema_migrations WHERE version >= 38");
   old.db.exec("ALTER TABLE x_post_translations DROP COLUMN author_display_name");
+  for (const column of ["related_author", "related_display_name", "related_body", "related_translation", "body_translation"]) {
+    old.db.exec("ALTER TABLE x_post_translations DROP COLUMN " + column);
+  }
   old.db.prepare("INSERT INTO x_post_events (tweet_id, received_at) VALUES (?, ?)").run("100", 1);
   old.db.prepare(
     "INSERT INTO x_post_translations (tweet_id, author, body, groups_json, attempts, next_attempt_at, post_type, related_tweet_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -84,6 +87,7 @@ test("X post display-name migration preserves already queued posts", t => {
   assert.equal(row.author, "example");
   assert.equal(row.author_display_name, null);
   assert.equal(row.body, "queued");
+  assert.equal(upgraded.db.prepare("SELECT related_body FROM x_post_translations WHERE tweet_id = '100'").get()?.related_body, null);
   assert.equal(upgraded.listSchemaMigrations().filter(migration => migration.version === 38).length, 1);
   upgraded.close();
 });
@@ -299,6 +303,7 @@ test("versioned migrations are recorded once and provision V3 authority tables",
       { version: 36, name: "track-cloud-x-post-types" },
       { version: 37, name: "archive-daily-chat-ranking-counts" },
       { version: 38, name: "store-cloud-x-post-author-display-names" },
+      { version: 39, name: "store-cloud-x-post-context" },
     ],
   );
   const tables = first.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
@@ -326,7 +331,7 @@ test("versioned migrations are recorded once and provision V3 authority tables",
   const second = new SharedDb(dbPath);
   assert.deepEqual(
     second.listSchemaMigrations().map((migration) => migration.version),
-    Array.from({ length: 38 }, (_, i) => i + 1),
+    Array.from({ length: 39 }, (_, i) => i + 1),
     "reopening must not apply or record the same migration twice",
   );
   second.close();
@@ -1263,7 +1268,7 @@ test("image editing and image-request migrations upgrade v4.1.12 archives", t =>
   old.close();
   const upgraded = new SharedDb(dbPath);
   assert.equal(upgraded.db.prepare("SELECT text FROM outbox WHERE id = ?").get(id)?.text, "pending text");
-  assert.equal(upgraded.listSchemaMigrations().at(-1)?.version, 38);
+  assert.equal(upgraded.listSchemaMigrations().at(-1)?.version, 39);
   const columns = upgraded.db.prepare("PRAGMA table_info(image_previews)").all() as Array<{ name: string; dflt_value: string | null }>;
   assert.equal(columns.find(column => column.name === "publication_state")?.dflt_value, "'published'");
   const now = Date.now();

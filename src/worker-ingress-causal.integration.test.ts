@@ -2193,6 +2193,102 @@ test("unified replay: a new visual question can reuse a discussed image while em
   assert.equal(f.ai.calls.length, 2);
 });
 
+function repairReplay(t: test.TestContext) {
+  const edits: { prompt: string; count: number }[] = [];
+  const resolved: string[] = [];
+  const f = conversationReplay(t, {}, false, undefined, new ImagePipeline({
+    localizeDataUrl: async image => { resolved.push(image.file ?? ""); return REPLAY_IMAGE_DATA_URL; },
+  }), { imageGeneration: {
+    async generate(input) {
+      edits.push({ prompt: input.prompt, count: input.referenceImages?.length ?? 0 });
+      const filePath = path.join(f.dataDir, "generated-images", "repair.png");
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      const bytes = Buffer.from(REPLAY_IMAGE_DATA_URL.split(",")[1]!, "base64");
+      writeFileSync(filePath, bytes);
+      return { filePath, modelId: "image", model: "image", fallbackUsed: false, mimeType: "image/png", byteLength: bytes.length };
+    },
+    async discard() {}, async cleanup() { return 0; },
+  } });
+  const u = unifiedReplay(t, f, input => ({
+    action: "edit", relation: input.pendingRequest ? "supplement" : "new",
+    ...(input.pendingRequest ? { continuesPending: true, sourceRowIds: [...input.pendingRequest.sourceRowIds, input.sourceRowId] } : {}),
+    missingFields: input.pendingRequest ? ["reference", "instruction"] : ["instruction"],
+  }));
+  return { ...f, ...u, edits, resolved };
+}
+
+test("repair replay: quoted screenshot is edited immediately despite a false missing instruction", async t => {
+  const f = repairReplay(t);
+  const photo = f.add("", "20002", { passive: true, images: [{ file: "original.png" }] });
+  t.mock.method(f.transport as Required<WorkerTransport>, "getMessage", async () => ({
+    groupId: GROUP_ID, messageId: photo.id, text: "", images: [{ file: "original.png" }],
+  }));
+  const first = f.add("修复修改一下这张图片，顺便帮他情况一下磁盘空间", USER_ID, { replyToMessageId: photo.id });
+  await f.run(first);
+  await f.run(first);
+  assert.equal(f.edits.length, 1, JSON.stringify(identityOutbox(f)));
+  assert.equal(f.edits[0]!.count, 1);
+  assert.match(f.edits[0]!.prompt, /修复/);
+  assert.match(f.edits[0]!.prompt, /清理.*磁盘空间/);
+  assert.match(f.edits[0]!.prompt, /进度条/);
+  assert.doesNotMatch(f.edits[0]!.prompt, /情况一下/);
+  assert.ok(!identityOutbox(f).some(row => row.text.includes("改成什么样")));
+});
+
+test("repair replay: unavailable quoted reference accepts a fresh image with the original instruction", async t => {
+  const f = repairReplay(t);
+  await f.run(f.add("请修复图片，提升清晰度", USER_ID, { replyToMessageId: "unavailable" }));
+  assert.match(identityOutbox(f).at(-1)!.text, /重新附图/);
+  const fresh = f.add("", USER_ID, { passive: true, images: [{ file: "fresh.png" }] });
+  await f.run(fresh);
+  assert.equal(f.edits.length, 1);
+  assert.match(f.edits[0]!.prompt, /提升清晰度/);
+  assert.deepEqual(f.resolved, ["fresh.png"]);
+});
+
+test("repair replay: keep the original image when a repair replies to a delivered clarification", async t => {
+  const f = repairReplay(t);
+  await f.run(f.add("改一下图片", USER_ID, { images: [{ file: "original.png" }] }));
+  const quoteId = "receipt-" + identityOutbox(f).at(-1)!.id;
+  f.ack();
+  await f.run(f.add("修好", USER_ID, { replyToMessageId: quoteId }));
+  assert.equal(f.edits.length, 1);
+  assert.deepEqual(f.resolved, ["original.png"]);
+});
+
+test("repair replay: real multi-image requests keep both reference attachments", async t => {
+  const f = repairReplay(t);
+  await f.run(f.add("把两张图改一下", USER_ID, { images: [{ file: "a.png" }] }));
+  await f.run(f.add("合成一张", USER_ID, { images: [{ file: "b.png" }] }));
+  assert.equal(f.edits[0]?.count, 2);
+});
+
+test("repair replay: text before a replacement attachment survives incorrect missing fields", async t => {
+  const f = repairReplay(t);
+  await f.run(f.add("帮我修复一下图片，把磁盘空间清理一下"));
+  await f.run(f.add("修好"));
+  await f.run(f.add("", USER_ID, { images: [{ file: "disk.png" }], passive: true }));
+  assert.equal(f.edits.length, 1, JSON.stringify(identityOutbox(f)));
+  assert.match(f.edits[0]!.prompt, /磁盘空间/);
+  assert.deepEqual(f.resolved, ["disk.png"]);
+  assert.ok(!identityOutbox(f).some(row => row.text.includes("改成什么样")));
+});
+
+test("repair replay: stop repeating a missing instruction, replace a previous reference, accept a later repair", async t => {
+  const f = repairReplay(t);
+  await f.run(f.add("帮我改一下图片", USER_ID, { images: [{ file: "old.png" }] }));
+  await f.run(f.add("", USER_ID, { images: [{ file: "new.png" }], passive: true }));
+  await f.run(f.add("改一下"));
+  const replies = identityOutbox(f);
+  assert.equal(replies.length, 2);
+  assert.match(replies[1]!.text, /修好/);
+  assert.equal(f.edits.length, 0);
+  await f.run(f.add("修好"));
+  assert.equal(f.edits.length, 1);
+  assert.deepEqual(f.resolved, ["new.png"]);
+  assert.match(f.edits[0]!.prompt, /保留.*修复/);
+});
+
 test("unified replay: a missing image instruction is continued without another @ and can be cancelled", async t => {
   const prompts: string[] = [];
   const f = conversationReplay(t, {}, false, undefined, undefined, { imageGeneration: {
@@ -2330,6 +2426,234 @@ const replayIdentities = [
   { userIds: ["20002"], names: ["成员乙", "乙别称", "重名"] },
   { userIds: ["20003"], names: ["成员丙", "重名"] },
 ];
+test("quote selection: route a rolling week directly and attribute the original once", async t => {
+  const f = conversationReplay(t, { memoryDisabledUserIds: ["20004"], blacklistedUserIds: ["20005"] });
+  const u = unifiedReplay(t, f, () => ({ action: "chat_summary" }));
+  const seen: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => {
+    seen.push(data);
+    const batch = JSON.parse(data);
+    const pick = batch.lines.find((line: { text: string }) => line.text === "没有关键词的原话");
+    return JSON.stringify({ ids: pick ? [pick.id] : [], speaker: "错误署名" });
+  });
+  const row = f.add("没有关键词的原话", "20002", { passive: true });
+  f.db.db.prepare("UPDATE messages SET sender_card=? WHERE id=?").run("成员乙", row.input.sourceRowId);
+  const gone = f.add("撤回内容", "20002", { passive: true, elapsed: 4 * 86400000 });
+  f.db.markRetracted(GROUP_ID, gone.id, Date.now());
+  for (const id of ["20004", "20005"]) f.add("隐私内容", id, { passive: true });
+  for (let i = 0; i < 1200; i++) f.add("话题" + i, "20003", { passive: true, elapsed: 1 });
+  const request = f.add("根据近几天的聊天记录中，最变态的一句话是什么，是谁发的");
+  await u.run(request);
+  await u.run(request);
+  const replies = identityOutbox(f);
+  assert.equal(replies.length, 1);
+  assert.match(replies[0]!.text, /我觉得.*「没有关键词的原话」.*成员乙.*北京时间/s);
+  assert.doesNotMatch(replies[0]!.text, /错误署名|总结/);
+  assert.equal(u.inputs.length, 0);
+  assert.equal(seen.length, 6);
+  assert.doesNotMatch(seen.join(""), /撤回内容|隐私内容/);
+});
+
+test("explicit history: retain the mentioned member, answer without a classifier and narrow on the first period", async t => {
+  const f = conversationReplay(t, { manualIdentities: replayIdentities });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员乙" }]);
+  const calls: string[] = [];
+  let scanned = 0;
+  f.bot.setChatHistoryAnswerer(async data => {
+    const batch = JSON.parse(data);
+    if (batch.mode === "history_scan") {
+      scanned += batch.lines.length;
+      return JSON.stringify({ ids: batch.lines.filter((row: { text: string }) => row.text.includes("八点")).map((row: { id: number }) => row.id) });
+    }
+    calls.push(data);
+    return "他说八点上线。";
+  });
+  const u = unifiedReplay(t, f, () => ({ action: "chat_summary", missingFields: ["period"] }));
+  const now = Date.now();
+  const midday = new Date(new Date(now + 8 * 3600000).toISOString().slice(0, 10) + "T12:00:00+08:00").getTime();
+  f.add("昨天约了九点上线吃鸡", "20002", { passive: true, elapsed: midday - now - 86400000 });
+  f.add("今天八点上线吃鸡", "20002", { passive: true, elapsed: 86400000 });
+  for (let i = 0; i < 972; i++) f.add("无关的话题" + i, "20003", { passive: true, elapsed: 1 });
+  const original = f.add("结合聊天记录 计算一下 什么时候可以上线吃鸡");
+  (original.event.message as MessageSegment[]).push({ type: "at", data: { qq: "20002" } });
+  await u.run(original);
+  assert.equal(scanned, 974);
+  assert.equal(identityOutbox(f).at(-1)?.text, "他说八点上线。");
+  assert.match(calls[0]!, /成员乙/);
+  assert.match(calls[0]!, /今天八点上线吃鸡/);
+  assert.doesNotMatch(calls[0]!, /昨天约了九点/);
+  f.ack();
+  const today = f.add("今天");
+  await u.run(today);
+  await u.run(today);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1]!, /什么时候可以上线吃鸡/);
+  assert.match(calls[1]!, /今天八点上线吃鸡/);
+  assert.doesNotMatch(calls[1]!, /昨天约了九点/);
+  assert.equal(u.inputs.length, 0);
+  assert.equal(f.ai.calls.length, 0);
+  assert.equal(identityOutbox(f).length, 2);
+});
+
+test("explicit history: use earlier days only when needed and forget them with an explicit filter", async t => {
+  const f = conversationReplay(t, { manualIdentities: replayIdentities });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员乙" }]);
+  const calls: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => { calls.push(data); return "今天还没有确定时间。"; });
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  const day = 86400000;
+  f.add("今晚九点上号", "20002", { passive: true });
+  f.add("八点多能上号", "20002", { passive: true, elapsed: day });
+  f.add("今天可能加班", "20002", { passive: true, elapsed: day });
+  const question = f.add("根据聊天记录判断成员乙几点上号");
+  await u.run(question);
+  assert.match(calls[0]!, /九点上号/);
+  assert.match(calls[0]!, /八点多能上号/);
+  assert.match(calls[0]!, /今天可能加班/);
+  await u.run(f.add("只看今天"));
+  assert.doesNotMatch(calls[1]!, /九点上号|八点多能上号/);
+  assert.match(calls[1]!, /今天可能加班/);
+  f.db.markRetracted(GROUP_ID, question.id, Date.now());
+  await u.run(f.add("昨天"));
+  assert.equal(calls.length, 2);
+});
+
+test("explicit history: ordinary chat first, opt in on the second turn, then expire or change topics", async t => {
+  const f = conversationReplay(t);
+  const calls: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => { calls.push(data); return "改到周六了。"; });
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  f.add("聚会改到周六了", "20003", { passive: true });
+  await u.run(f.add("聚会定在什么时候？"));
+  f.ack();
+  assert.equal(f.ai.calls.length, 1);
+  assert.equal(calls.length, 0);
+  f.add("别的话题", "20003", { passive: true });
+  await u.run(f.add("你结合聊天记录再算一下"));
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /聚会定在什么时候/);
+  assert.match(calls[0]!, /聚会改到周六/);
+  assert.equal(u.inputs.length, 1);
+  await u.run(f.add("今天", "20003"));
+  await u.run(f.add("昨天", USER_ID, { elapsed: 121000 }));
+  await u.run(f.add("结合聊天记录，聚会定在什么时候？"));
+  assert.equal(calls.length, 2);
+  await u.run(f.add("讲个笑话"));
+  await u.run(f.add("今天"));
+  assert.equal(calls.length, 2);
+});
+
+test("explicit history: protect scoped evidence, preserve corrections, fail closed on DS outage", async t => {
+  const f = conversationReplay(t, { memoryDisabledUserIds: ["20004"], blacklistedUserIds: ["20005"] });
+  const calls: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => { calls.push(data); throw new Error("timeout"); });
+  const u = unifiedReplay(t, f, () => ({ action: "chat_summary", missingFields: ["period"] }));
+  const first = f.add("聚会原定周四", "20002", { passive: true });
+  const change = f.add("改成周五吧", "20003", { passive: true });
+  f.db.db.prepare("UPDATE messages SET reply_to=? WHERE id=?").run(first.id, change.input.sourceRowId);
+  for (const id of ["20004", "20005"]) f.add("聚会排除发言", id, { passive: true });
+  const gone = f.add("聚会撤回发言", "20003", { passive: true });
+  f.db.markRetracted(GROUP_ID, gone.id, Date.now());
+  f.add("聚会其他群发言", "20002", { groupId: "9999", passive: true });
+  await u.run(f.add("根据最近一小时的聊天记录分析一下聚会最后定在哪天"));
+  assert.match(calls[0]!, /聚会原定周四/);
+  assert.match(calls[0]!, /改成周五/);
+  assert.doesNotMatch(calls[0]!, /排除发言|撤回发言|其他群发言/);
+  assert.match(identityOutbox(f).at(-1)!.text, /没能分析/);
+  assert.equal(f.ai.calls.length, 0);
+  assert.equal(u.inputs.length, 0);
+});
+
+test("explicit history: blocked context and an empty transcript never reach the model", async t => {
+  for (const config of [{ ambientGroupContextEnabled: false }, {}, { memoryDisabledUserIds: [USER_ID] }]) {
+    const f = conversationReplay(t, config);
+    let calls = 0;
+    f.bot.setChatHistoryAnswerer(async () => { calls++; return "禁止"; });
+    const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+    await u.run(f.add("结合聊天记录，聚会定在哪天？"));
+    assert.equal(calls, 0);
+    assert.match(identityOutbox(f).at(-1)!.text, /无法使用|没找到/);
+  }
+});
+
+test("clarification guard: ask once, give one example, keep the original deadline and accept the period", async t => {
+  const f = conversationReplay(t);
+  t.mock.method(f.bot as any, "getRuntimeCommands", async () => [
+    { id: "chat_summary", primary: "#总结", aliases: [], enabled: true, permission: "member" },
+  ]);
+  (f.bot as any).groupConfigService.isSuperAdmin = async () => false;
+  (f.bot as any).dailyReportService.buildChatSummary = async () => "已经完成总结";
+  const u = unifiedReplay(t, f, input => ({ action: "chat_summary", missingFields: ["period"],
+    ...(input.pendingRequest ? { relation: "supplement", continuesPending: true } : {}) }));
+  const first = f.add("给我一份群聊概览");
+  await u.run(first);
+  await u.run(f.add("群聊概览啊"));
+  await u.run(f.add("就是概览"));
+  assert.equal(identityOutbox(f).length, 2);
+  assert.match(identityOutbox(f)[1]!.text, /记下/);
+  assert.equal(f.db.db.prepare("SELECT expires_at FROM request_intent_pending").get()?.expires_at, first.input.nowMs + 120000);
+  await u.run(f.add("今天"));
+  assert.equal(identityOutbox(f).at(-1)!.text, "已经完成总结");
+});
+
+test("explicit history: a real summary still resolves a single period supplement without reclassification", async t => {
+  const f = conversationReplay(t);
+  const u = unifiedReplay(t, f, () => ({ action: "chat_summary", missingFields: ["period"] }));
+  const ranges: string[] = [];
+  t.mock.method(f.bot as any, "getRuntimeCommands", async () => [
+    { id: "chat_summary", primary: "#总结", aliases: [], enabled: true, permission: "member" },
+  ]);
+  (f.bot as any).groupConfigService.isSuperAdmin = async () => false;
+  (f.bot as any).groupConfigService.isAdmin = async () => false;
+  (f.bot as any).dailyReportService.buildChatSummary = async (args: { request: { label: string } }) => {
+    ranges.push(args.request.label);
+    return "群聊概览";
+  };
+  await u.run(f.add("给我一份群聊概览"));
+  assert.match(identityOutbox(f).at(-1)!.text, /想看今天/);
+  await u.run(f.add("今天"));
+  await u.run(f.add("总结昨天的聊天记录"));
+  assert.deepEqual(ranges, ["今天", "昨天"]);
+  assert.equal(u.inputs.length, 1);
+  assert.equal(f.ai.calls.length, 0);
+});
+
+test("explicit history: explain the single-member limit and accept a corrected mention", async t => {
+  const f = conversationReplay(t);
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员乙" }]);
+  const calls: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => { calls.push(data); return "提到过加班。"; });
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  f.add("工作好多，又加班", "20002", { passive: true });
+  const request = f.add("根据近七天的聊天记录，分析一下是否是真的很爱工作");
+  for (const qq of ["20002", "20003"]) (request.event.message as MessageSegment[]).push({ type: "at", data: { qq } });
+  await u.run(request);
+  assert.match(identityOutbox(f).at(-1)!.text, /只支持 @ 一位群友/);
+  assert.equal(calls.length, 0);
+  const member = f.add("@20002");
+  (member.event.message as MessageSegment[]).splice(-1, 1, ...["20002","20002"].map(qq => ({ type: "at" as const, data: { qq } })));
+  await u.run(member);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /爱工作/);
+});
+
+test("explicit history: a single target supplement resolves the original question", async t => {
+  const f = conversationReplay(t);
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员乙" }]);
+  const calls: string[] = [];
+  f.bot.setChatHistoryAnswerer(async data => { calls.push(data); return "八点"; });
+  const u = unifiedReplay(t, f, () => ({ action: "chat" }));
+  f.add("八点上号", "20002", { passive: true });
+  await u.run(f.add("结合聊天记录他几点上线？"));
+  assert.match(identityOutbox(f).at(-1)!.text, /哪位/);
+  const member = f.add("@20002");
+  (member.event.message as MessageSegment[]).splice(-1, 1, { type: "at", data: { qq: "20002" } });
+  await u.run(member);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /几点上线/);
+  assert.match(calls[0]!, /成员乙/);
+});
+
 test("unified replay: member clarifications accept scoped replies and member-only mentions before vision", async t => {
   const f = conversationReplay(t, {
     manualIdentities: [{ userIds: ["20002"], names: ["成员甲", "小北风"] }],
@@ -2484,9 +2808,11 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   t.mock.method(f.transport, "listGroupMembersStrict", async () => [{ user_id: 20002, card: "成员甲" }]);
   const liveCalls: string[] = [];
   const completeDays: Array<[number, string]> = [];
+  const subjects: string[] = [];
   f.bot.setChatRankingService({
     isRolloutEnabled: () => true, async cleanup() {},
     async send(args) {
+      if (args.target) subjects.push(args.target.name);
       if (args.days !== undefined) completeDays.push([args.days, args.userId]);
       else liveCalls.push(args.period ?? "");
     },
@@ -2515,6 +2841,17 @@ test("unified replay: a recent evening ranking query uses archived reports inste
   await u.run(f.add("#排行 近0天", USER_ID, { passive: true }));
   assert.match(identityOutbox(f).at(-1)?.text ?? "", /请选择 1 到 30 个完整日/);
   assert.equal(completeDays.length, 4);
+  await u.run(f.add("近30天里，成员甲拿了几次群聊排行榜的第一名"));
+  await u.run(f.add("发言总榜查一下成员甲"));
+  await u.run(f.add("最近 30 天的发言总榜查一下成员甲"));
+  const mention = f.add("近七天发言总榜");
+  (mention.event.message as MessageSegment[]).push({ type: "at", data: { qq: "20002" } });
+  await u.run(mention);
+  await u.run(f.add("最近7天谁水群最多"));
+  assert.deepEqual(subjects, Array(4).fill("成员甲"));
+  assert.deepEqual(completeDays.slice(4), [30,30,30,7,7].map(days => [days, USER_ID]));
+  await u.run(f.add("发言总榜查一下未知群友"));
+  assert.match(identityOutbox(f).at(-1)!.text, /直接 @/);
   assert.equal(u.inputs.length, 0);
   assert.deepEqual(liveCalls, []);
   await u.run(f.add("今天群聊排行榜"));

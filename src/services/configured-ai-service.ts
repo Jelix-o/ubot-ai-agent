@@ -32,7 +32,7 @@ export type RuntimeAiService = Pick<
   | "generateBroadcastQuip"
   | "generateScheduledReminderText"
   | "generateChatPeriodSummary"
-> & Partial<Pick<AiService, "resolveConversationContext" | "translatePublicPost" | "classifyImageIntent" | "classifyRequest">>;
+> & Partial<Pick<AiService, "resolveConversationContext" | "answerChatHistory" | "translatePublicPost" | "classifyImageIntent" | "classifyRequest">>;
 
 type RuntimeAiFactory = (model: Pick<
   SystemModelConfig,
@@ -200,6 +200,12 @@ export class ConfiguredAiService implements RuntimeAiService, ImageIntentClassif
   async resolveConversationContext(args: Parameters<AiService["resolveConversationContext"]>[0]): Promise<string> {
     const service = await this.resolveService("reply");
     return service.resolveConversationContext ? service.resolveConversationContext(args) : "";
+  }
+
+  async answerChatHistory(data: string, signal: AbortSignal): Promise<string> {
+    const service = await this.resolveService("reply");
+    if (!service.answerChatHistory) throw new ConfiguredModelUnavailableError("ds");
+    return withModelOperation("chat_history_qa", undefined, () => service.answerChatHistory!(data, signal), this.modelIds.get(service));
   }
 
   async translatePublicPost(...args: Parameters<AiService["translatePublicPost"]>): Promise<string> {

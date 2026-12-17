@@ -38,6 +38,7 @@ export interface ChatRankingInput {
   now?: Date;
   period?: ChatRankingPeriod;
   days?: number;
+  target?: { id: string; name: string };
 }
 
 export class ChatRankingService {

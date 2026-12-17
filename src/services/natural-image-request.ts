@@ -1,3 +1,4 @@
+import { editPrompt, hasEditInstruction } from "./image-edit-instruction.js";
 import type { ParsedGroupMessage } from "../utils/message-parser.js";
 import {
   hasSelfAvatarTargetLead,
@@ -52,6 +53,7 @@ export type NaturalImageRequest =
   | {
       kind: "clarification";
       reason: NaturalImageClarificationReason;
+      followup?: "example" | "silent";
     };
 
 /**
@@ -169,13 +171,13 @@ export function parseNaturalImageRequestForIntent(
 
   if (!isAuthorized) return undefined;
   if (!hasReference) return { kind: "clarification", reason: "missing_reference" };
-  if (details?.missingFields?.includes("instruction")) return { kind: "clarification", reason: "missing_edit_instruction" };
+  if (details?.missingFields?.includes("instruction") && !hasEditInstruction(promptText)) return { kind: "clarification", reason: "missing_edit_instruction" };
   const parsed = parsePrompt(promptText);
   if (!parsed) return { kind: "clarification", reason: "invalid_ratio" };
   if (!parsed.prompt) return { kind: "clarification", reason: "missing_prompt" };
   return {
     kind: "edit",
-    prompt: parsed.prompt,
+    prompt: editPrompt(parsed.prompt),
     ...(parsed.size ? { size: parsed.size } : {}),
     referenceSource: hasTrustedReply ? "reply" : "attachment",
   };

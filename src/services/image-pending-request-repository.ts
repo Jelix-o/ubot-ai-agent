@@ -1,3 +1,4 @@
+import { validAskedFields, type AskedFields } from "./task-clarification.js";
 import type { SharedDb } from "../shared/sqlite.js";
 import type { ImageIntentMissingField } from "./image-intent-router-plugin.js";
 
@@ -8,6 +9,8 @@ export interface ImageIntentMaterialization {
   missingFields: ImageIntentMissingField[];
   pendingSourceRowId?: number;
   cancelled?: boolean;
+  asked?: AskedFields;
+  silent?: boolean;
 }
 
 export interface PendingImageRequest {
@@ -118,6 +121,8 @@ function normalizeImageIntentMaterialization(value: unknown): ImageIntentMateria
   if (pendingSourceRowIdValue !== undefined && (typeof pendingSourceRowIdValue !== "number" ||
       !Number.isSafeInteger(pendingSourceRowIdValue) || !normalizedSourceRowIds.includes(pendingSourceRowIdValue))) return undefined;
   const pendingSourceRowId = pendingSourceRowIdValue as number | undefined;
+  if (value.asked !== undefined && !validAskedFields(value.asked)) return undefined;
+  if (value.silent !== undefined && typeof value.silent !== "boolean") return undefined;
   const cancelled = value.cancelled;
   if (cancelled !== undefined && typeof cancelled !== "boolean") return undefined;
   return {
@@ -126,10 +131,12 @@ function normalizeImageIntentMaterialization(value: unknown): ImageIntentMateria
     missingFields: [...normalizedMissingFields],
     ...(pendingSourceRowId === undefined ? {} : { pendingSourceRowId }),
     ...(cancelled === undefined ? {} : { cancelled }),
+    ...(value.asked ? { asked: value.asked } : {}),
+    ...(value.silent ? { silent: true } : {}),
   };
 }
 
-const MATERIALIZATION_KEYS = new Set(["sourceRowIds", "target", "missingFields", "pendingSourceRowId", "cancelled"]);
+const MATERIALIZATION_KEYS = new Set(["sourceRowIds", "target", "missingFields", "pendingSourceRowId", "cancelled", "asked", "silent"]);
 const TARGET_KEYS = new Set(["sourceRowId", "start", "end"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

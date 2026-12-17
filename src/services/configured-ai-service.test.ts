@@ -79,6 +79,34 @@ class FakeRuntimeAiService implements RuntimeAiService {
   }
 }
 
+test("explicit history: only DS receives evidence with high thinking, no retries or fallback", async t => {
+  const store = await createSettingsStore(t);
+  const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));
+  const models = ["default", "ds"].map(id => model({ id, model: id }));
+  await store.update({ models, selectedModelIds: { reply: "default" } });
+  const calls: string[] = [];
+  const service = new ConfiguredAiService(fallback, store, "reply", selected =>
+    new OpenAiService(selected.baseUrl, "test", selected.model, {
+      async create(body: any, options: any) {
+        calls.push(body.model);
+        assert.equal(body.messages[1].content, "evidence");
+        assert.deepEqual(body.thinking, { type: "enabled" });
+        assert.equal(body.reasoning_effort, "high");
+        assert.equal(options.timeout, 90000);
+        assert.equal(options.maxRetries, 0);
+        assert.equal(body.tools, undefined);
+        return { choices: [{ message: { content: "答案" } }] };
+      },
+    } as never), "ds", undefined, true);
+  const call = () => service.answerChatHistory("evidence", new AbortController().signal);
+  assert.equal(await call(), "答案");
+  await store.update({ models: [models[0]!] });
+  await assert.rejects(call, ConfiguredModelUnavailableError);
+  assert.deepEqual(calls, ["ds"]);
+  assert.equal((await store.get()).selectedModelIds.reply, "default");
+  assert.equal(fallback.replyCalls, 0);
+});
+
 test("ConfiguredAiService uses the selected reply model", async (t) => {
   const store = await createSettingsStore(t);
   const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));

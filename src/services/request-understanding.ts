@@ -1,8 +1,8 @@
 import type { ImageIntentDetails, ImageIntentRouterInput } from "./image-intent-router-plugin.js";
 import { hasInlineSummaryContent, isQuotedContentSummaryRequest } from "../utils/chat-summary-request.js";
 
-export const REQUEST_ACTIONS = ["chat", "vision", "generate", "edit", "avatar_edit", "web_lookup", "knowledge_lookup", "bt_search", "html_preview", "reminder", "chat_summary", "chat_ranking", "speech", "song", "request_status", "clarify", "member_evaluation"] as const;
-const MODEL_REQUEST_ACTIONS = REQUEST_ACTIONS.filter(action => action !== "member_evaluation");
+export const REQUEST_ACTIONS = ["chat", "vision", "generate", "edit", "avatar_edit", "web_lookup", "knowledge_lookup", "bt_search", "html_preview", "reminder", "chat_summary", "chat_ranking", "speech", "song", "request_status", "clarify", "member_evaluation", "chat_history_qa"] as const;
+const MODEL_REQUEST_ACTIONS = REQUEST_ACTIONS.filter(action => action !== "member_evaluation" && action !== "chat_history_qa");
 export type RequestAction = typeof REQUEST_ACTIONS[number];
 export const REQUEST_MISSING_FIELDS = ["target", "instruction", "reference", "time", "content", "query", "period"] as const;
 export type RequestMissingField = typeof REQUEST_MISSING_FIELDS[number];
@@ -159,12 +159,13 @@ export const REQUEST_UNDERSTANDING_INSTRUCTION = [
   "‘用某种口吻做个图，台词是……’、‘你能生成一张蓝鲸图片吗’都是 generate，台词和风格是画面要求，不能退成文案聊天。有图也不必然是改图；用户要求另画新图仍是 generate。",
   "能力询问、教程、评价、否定、仅转述别人的要求都选 chat，不创建任务。‘不想聊了’等情绪表达是聊天内容，不是停止任务或生图指令。",
   "当前请求优先。引用是明确锚点；独立问题不续接无关旧图。没有明确引用时，自动图片只选本人最近两分钟最后一条有效图。",
-  "引用消息后说‘总结一下’‘概括上面那段’，是在总结引用内容，选择 chat（引用图片则 vision）；只有明确要求总结本群某个时间段才选 chat_summary。",
+  "引用消息后说‘总结一下’‘概括上面那段’，是在总结引用内容，选择 chat（引用图片则 vision）；只有明确要求总结本群某个时间段才选 chat_summary。要求结合记录回答具体问题时不要选群总结或追问时间范围，已经补充时间时清除缺失的 period。",
   "只@时，结合 candidates 中本人尚未得到回应的前文；图片后发一句心情再@，选 vision 并同时选图片和那句话。有相关文字无图片可选 chat。没有前文则 chat，不发明任务。",
   "‘我上面说的对吗’等明确自指追问必须选 opinionAnchorRowId；动作可以是 chat，但 relation 不能因此丢弃前文。多个观点候选时必须选其中一个，不得编造或遗漏锚点。",
   "围绕观点选图时使用 mediaSourceRowIds：观点前最近图片优先，必要时加入观点后最近一条，最多两条消息。资讯图和表情图都保留来源顺序，不能仅因后一张是表情就丢掉主图。",
   "sourceRowIds 只能使用给出的当前消息或候选 id，最多12条。mediaSourceRowId 是旧版单图字段；新输出优先 mediaSourceRowIds，且只能选带图片的候选。选中的文字和图片要能共同解释当前请求。",
   "relation=new|follow_up|supplement。pendingRequest 是待补充请求；只有明确补充该请求才 continuesPending=true。新的独立要求不继承，否定和取消不执行。",
+  "有图或已有改图请求时，修好、修复、美化、高清、优化是有效的改图指令，不能再填缺 instruction。截图中的磁盘清理按画面修改理解。补发原图选 edit 并接续原任务，保留之前的改图要求。仅问进度、否定、普通聊天不触发。不要重新索取已给出的内容。",
   "缺少必要信息仍选择明确动作，在 missingFields 填缺项，程序只追问缺项。已有具体画面不要要求画风、比例等可选参数。提醒缺时间填time、缺内容填content；查找缺对象填query；改图缺图填reference。",
   "input、time、content、avatarTarget 必须逐字摘录当前消息或选中候选中的片段，不撰写提示词，不编造日期、身份、URL或执行参数。头像目标不要包含‘的头像’，提及占位符完整复制。period仅用于发言排行。",
   "只选择一个主要动作；口吻、文案、构图等附加要求属于同一个生成任务。不得输出管理、配置、记忆修改、任意命令或工具名称。",
@@ -198,7 +199,7 @@ export function validateRequestUnderstanding(value: unknown, input: RequestUnder
   const item = value as Record<string, unknown>;
   const allowed = new Set(["action", "relation", "sourceRowIds", "mediaSourceRowId", "mediaSourceRowIds", "opinionAnchorRowId", "missingFields", "input", "time", "content", "avatarTarget", "period", "continuesPending"]);
   if (hostDecision && item.action === "member_evaluation") allowed.add("memberEvaluationTargetUserId");
-  if (Object.keys(item).some(key => !allowed.has(key)) || !REQUEST_ACTIONS.includes(item.action as RequestAction) || (item.action === "member_evaluation" && !hostDecision) ||
+  if (Object.keys(item).some(key => !allowed.has(key)) || !REQUEST_ACTIONS.includes(item.action as RequestAction) || (!hostDecision && (item.action === "member_evaluation" || item.action === "chat_history_qa")) ||
       !["new", "follow_up", "supplement"].includes(String(item.relation)) ||
       !Array.isArray(item.sourceRowIds) || item.sourceRowIds.length > 12 ||
       !Array.isArray(item.missingFields) || item.missingFields.length > 7 ||

@@ -1,3 +1,4 @@
+import { analyzeHistory } from "./services/history-analysis.js";
 import { ReminderInteractionService } from "./services/reminder-interaction-service.js";
 import { RequestFeedbackService } from "./services/request-feedback-service.js";
 import { parseXPostLookup, X_POST_ACCOUNT_PROMPT, type XPostLookupRequest, type XPostLookupService } from "./services/x-post-lookup.js";
@@ -175,8 +176,11 @@ import type {
   SystemCommandConfig,
   TokenCostControlSettings,
 } from "./types.js";
+import type { Clarify } from "./services/task-clarification.js";
+import { selectQuotes } from "./services/history-quotes.js";
+import { quoteCount, historyIntent, historyPeriod, historyPeriodOnly, historyWindow } from "./services/chat-history-request.js";
 import { hasInlineSummaryContent, isBareChatSummaryRequest, isQuotedContentSummaryRequest, parseChatSummaryRequest } from "./utils/chat-summary-request.js";
-import { asksForHistoricalChatRanking, isChatRankingDayCount, naturalChatRankingDays, naturalChatRankingPeriod, parseArchivedChatRankingRequest, parseChatRankingDays, parseChatRankingPeriod, type ArchivedChatRankingRequest, type ChatRankingPeriod } from "./utils/chat-ranking-request.js";
+import { rankingMemberLabel, asksForHistoricalChatRanking, isChatRankingDayCount, naturalChatRankingDays, naturalChatRankingPeriod, parseArchivedChatRankingRequest, parseChatRankingDays, parseChatRankingPeriod, type ArchivedChatRankingRequest, type ChatRankingPeriod } from "./utils/chat-ranking-request.js";
 import type { ChatRankingService } from "./services/chat-ranking-service.js";
 import { parseGroupMessage } from "./utils/message-parser.js";
 import { formatReplyMessages } from "./utils/reply-format.js";
@@ -517,6 +521,7 @@ interface HandleGroupMessageOptions {
   allowReplyWithoutMention?: boolean;
   /** Source row and trusted ingress facts supplied by Worker special routing. */
   imageRequestSourceRowId?: number;
+  onMissingImageReference?: (reason: string) => string | undefined;
   hasTrustedBotMention?: boolean;
   hasTrustedReply?: boolean;
   replyIsGeneratedImage?: boolean;
@@ -529,6 +534,7 @@ interface HandleGroupMessageOptions {
 }
 
 interface ImageRequestExecutionOptions {
+  onMissingImageReference?: (reason: string) => string | undefined;
   avatarRequest?: AvatarEditRequest;
   parsedPrompt?: ReturnType<typeof parseImagePrompt>;
   /** A router-selected natural generation must not inherit message media. */
@@ -650,7 +656,7 @@ export class BotApplication {
     private readonly qqAdminAuthorization?: QqAdminAuthorization,
     /** Read-only, bounded access to the durable recent group transcript. */
     private readonly recentGroupEvidenceService?: Pick<RecentGroupEvidenceService, "list"> &
-      Partial<Pick<RecentGroupEvidenceService, "listAmbient">>,
+      Partial<Pick<RecentGroupEvidenceService, "listAmbient" | "history">>,
     /** Optional during the V3 library rollout so legacy embeddings remain valid. */
     private readonly memeLibraryService?: MemeLibraryRuntimeService,
     /** Text-to-image generation is V3-only and absent in compatibility embeddings. */
@@ -870,9 +876,170 @@ export class BotApplication {
     return undefined;
   }
 
+  private historyAnswerer?: (data: string, signal: AbortSignal) => Promise<string>;
+
+  setChatHistoryAnswerer(answerer: NonNullable<BotApplication["historyAnswerer"]>): void {
+    this.historyAnswerer = answerer;
+  }
+
+  async handleHistoryQuestion(
+    event: NapcatGroupMessageEvent,
+    context: { sourceRowId: number; receivedAt: number; turns: Array<{ event: NapcatGroupMessageEvent; sourceRowId: number }>; clarify?: Clarify },
+    signal: AbortSignal,
+  ): Promise<"waiting" | void> {
+    const groupId = String(event.group_id);
+    const group = await this.groupConfigService.getGroup(groupId);
+    const policy = await this.requestUnderstandingPolicy(event);
+    if (!group || !policy.allowed) return;
+    const reply = async (text: string) => {
+      signal.throwIfAborted();
+      await this.sendText(groupId, text, String(event.message_id));
+    };
+    if (!this.isCapabilityEnabled("conversation")) {
+      await this.rejectCapability(groupId, "conversation");
+      return;
+    }
+    if (!policy.includeRecent || group.ambientGroupContextEnabled === false || !this.recentGroupEvidenceService?.history) {
+      await reply("当前无法使用本群聊天记录回答。");
+      return;
+    }
+    const turns = context.turns.map(({ event: source }) => ({
+      text: Array.isArray(source.message) ? structuredRequestText(source.message) : source.message,
+      parsed: parseGroupMessage(source.message, this.botQq),
+    }));
+    const original = turns[0]!;
+    const question = original.text.trim();
+    if (!question || historyIntent(question) === "reconsider" || historyPeriodOnly(question)) {
+      await reply("想让我结合聊天记录回答哪个问题？把原问题再发一下吧。");
+      return;
+    }
+    const override = turns.slice(1).reverse().map(turn => {
+      if (historyIntent(turn.text) === "reconsider") return historyPeriod(turn.text);
+      return historyPeriodOnly(turn.text);
+    }).find(Boolean);
+    const count = quoteCount(question);
+    const window = historyWindow(question, context.receivedAt, override ?? (count && !historyPeriod(question) ? "近七天" : undefined));
+    const targetTurn = turns.slice().reverse().find(turn => turn.parsed.verifiedMentionUserIds.length);
+    const ids = [...new Set(targetTurn?.parsed.verifiedMentionUserIds.filter(id => id !== this.botQq && /^\d+$/u.test(id)))];
+    const alias = resolveSavedAliasEvaluationTarget(group, question);
+    const targetConflict = targetTurn === original && alias.status === "resolved" && ids.length === 1 &&
+      alias.target.userId !== ids[0];
+    const quoteId = original.parsed.replyMessageId;
+    if (!ids.length && quoteId) {
+      const quote = await this.resolveReplyContext(group, quoteId);
+      if (!quote) { await reply("这条引用已不可用，请重新引用。"); return; }
+      if (quote.userId && quote.userId !== this.botQq) ids.push(quote.userId);
+    }
+    if (!ids.length && alias.status === "resolved" && alias.target.userId) ids.push(alias.target.userId);
+    if (targetConflict || ids.length > 1 || (!ids.length && (alias.status === "ambiguous" ||
+        /(?:他|她)(?!们)(?:今天|今晚|是|说|几|会|能|什么|的|在|打算|要|有|为啥|怎么)|@\S/u.test(question)))) {
+      const text = ids.length > 1 ? "一次只支持 @ 一位群友，请重新 @ 一个人就好。" : "你指的是哪位群友？请直接 @ 一下。";
+      const prompt = context.clarify ? context.clarify("target", text) : text;
+      if (prompt) await reply(prompt);
+      return "waiting";
+    }
+
+    let target: { id: string; name: string } | undefined;
+    if (ids.length) {
+      const id = ids[0]!;
+      if (policy.excludedUserIds.includes(id)) {
+        await reply("当前没有可用于回答这位群友相关问题的聊天记录。");
+        return;
+      }
+      let members: NapcatGroupMember[];
+      try {
+        const read = this.transport.listGroupMembersStrict ?? this.transport.listGroupMembers;
+        if (!read) throw new Error("directory_unavailable");
+        members = await refreshIdentityDirectory(() => read.call(this.transport, groupId, { refresh: true }));
+      } catch {
+        await reply("群成员名单暂时读不到，稍后再问我吧。");
+        return;
+      }
+      const resolution = resolveMemberIdentityQuery({
+        kind: "who", label: "", groupScoped: true, directedByTrustedBotMention: true,
+      }, { group, userId: String(event.user_id), targets: [{ userId: id, names: [], source: "mention" }], botQq: this.botQq, members });
+      if (resolution.status !== "resolved") {
+        const prompt = context.clarify ? context.clarify("target", resolution.text) : resolution.text;
+        if (prompt) await reply(prompt);
+        return "waiting";
+      }
+      const member = members.find(item => String(item.user_id) === id);
+      const name = resolveManualIdentityTarget(group, id, "mention")?.names[0] || member?.card?.trim() || member?.nickname?.trim();
+      target = { id, name: name?.slice(0, 30) || "这位群友" };
+    }
+    const requestValid = () => !context.turns.some(turn =>
+      this.conversationContextRepository?.orchestration.isReferenceRetracted(groupId, String(turn.event.message_id))) &&
+      (!quoteId || !this.conversationContextRepository?.orchestration.isReferenceRetracted(groupId, quoteId));
+    if (!requestValid()) return;
+    let evidence;
+    try {
+      evidence = this.recentGroupEvidenceService.history({
+        ...window, allQuotes: Boolean(count), groupId, question, target, quoteId, sourceRowId: context.sourceRowId, receivedAt: context.receivedAt,
+        excludedUserIds: policy.excludedUserIds, requestIds: context.turns.map(turn => turn.sourceRowId),
+      });
+    } catch (error) {
+      logWarn("History evidence read failed.", { groupId, errorName: error instanceof Error ? error.name : "unknown" });
+      await reply("暂时读不到本群的聊天记录，稍后再问我吧。");
+      return;
+    }
+    if (!evidence.lines.length) {
+      await reply("这段时间没找到相关发言，暂时判断不了。");
+      return;
+    }
+    if (count) {
+      const answerer = this.historyAnswerer;
+      const valid = async (indices: number[]) => {
+        const current = await this.requestUnderstandingPolicy(event);
+        return current.allowed && current.includeRecent && requestValid() && this.isCapabilityEnabled("conversation") &&
+          (await this.groupConfigService.getGroup(groupId))?.ambientGroupContextEnabled !== false &&
+          evidence.valid(current.excludedUserIds, indices);
+      };
+      const result = answerer && await selectQuotes({
+        question, scope: window.label, count, lines: evidence.lines, signal, valid,
+        ask: data => withModelOperation("chat_history_qa", groupId, () => answerer(data, signal), "ds"),
+      }).catch(() => undefined);
+      signal.throwIfAborted();
+      if (await valid(result?.selected ?? [])) {
+        await reply(result && !hasUnsafeReplyArtifacts(result.answer, question) ? result.answer : "这次没能选出合适的原话，稍后再问我吧。");
+      }
+      return;
+    }
+    let answer: string;
+    try {
+      signal.throwIfAborted();
+      if (!this.historyAnswerer) throw new Error("history_model_missing");
+      const answerer = this.historyAnswerer;
+      answer = await analyzeHistory({
+        question, scope: window.label, now: beijingTime(new Date(context.receivedAt)), target: target?.name,
+        lines: evidence.lines, signal,
+        ask: data => withModelOperation("chat_history_qa", groupId, () => answerer(data, signal), "ds"),
+        valid: async indices => {
+          const current = await this.requestUnderstandingPolicy(event);
+          return current.allowed && current.includeRecent && requestValid() && this.isCapabilityEnabled("conversation") &&
+            (!target || !current.excludedUserIds.includes(target.id)) &&
+            (await this.groupConfigService.getGroup(groupId))?.ambientGroupContextEnabled !== false &&
+            evidence.valid(current.excludedUserIds, indices);
+        },
+      });
+      if (!answer || hasUnsafeReplyArtifacts(answer, question) || /\[CQ:|@\d{5,}|【本群实时总结】/u.test(answer)) {
+        throw new Error("history_answer_invalid");
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      logWarn("History answer unavailable.", { groupId, errorName: error instanceof Error ? error.name : "unknown" });
+      answer = "这次没能分析聊天记录，稍后再问我吧。";
+    }
+    const current = await this.requestUnderstandingPolicy(event);
+    if (current.allowed && current.includeRecent && requestValid() && this.isCapabilityEnabled("conversation") &&
+        (await this.groupConfigService.getGroup(groupId))?.ambientGroupContextEnabled !== false &&
+        (!target || !current.excludedUserIds.includes(target.id)) && evidence.valid(current.excludedUserIds)) {
+      await reply(answer);
+    }
+  }
+
   async handleMemberEvaluation(
     event: NapcatGroupMessageEvent,
-    context: { sourceRowId: number; receivedAt: number; supplement: boolean; inheritedTargetUserId?: string; previousRequestTexts?: string[] },
+    context: { sourceRowId: number; receivedAt: number; supplement: boolean; inheritedTargetUserId?: string; previousRequestTexts?: string[]; clarify?: Clarify },
     signal?: AbortSignal,
   ): Promise<"waiting" | { targetUserId: string } | void> {
     const groupId = String(event.group_id);
@@ -909,7 +1076,8 @@ export class BotApplication {
       await this.sendText(groupId, text, String(event.message_id));
     };
     const ask = async (text: string): Promise<"waiting"> => {
-      await reply(text);
+      const prompt = context.clarify ? context.clarify("target", text) : text;
+      if (prompt) await reply(prompt);
       return "waiting";
     };
     if (correctionLabel && !previousRequest) {
@@ -1000,7 +1168,7 @@ export class BotApplication {
   }
 
   /** Typed capability dispatch; no model-written command is ever executed. */
-  async handleUnderstoodAction(event: NapcatGroupMessageEvent, understanding: RequestUnderstanding, sourceText: string, signal?: AbortSignal): Promise<"waiting" | void> {
+  async handleUnderstoodAction(event: NapcatGroupMessageEvent, understanding: RequestUnderstanding, sourceText: string, signal?: AbortSignal, clarify?: Clarify): Promise<"waiting" | void> {
     const group = await this.groupConfigService.getGroup(String(event.group_id));
     if (!group || !(await this.requestUnderstandingPolicy(event)).allowed) return;
     const commands = await this.getRuntimeCommands();
@@ -1014,10 +1182,19 @@ export class BotApplication {
     const ask = (text: string) => this.sendText(group.groupId, text);
     if (understanding.action !== "reminder" && understanding.missingFields.length) {
       const prompts = { target: "你指的是谁或哪一项？", reference: "请发一下要参考的内容。", instruction: "你希望我怎么处理？", time: "哪一天、几点提醒？", content: "到时要提醒你什么？", query: "想查什么内容？", period: "想看今天、昨天，还是最近一小时？" };
-      await ask(prompts[understanding.missingFields[0]!]); return "waiting";
+      const field = understanding.missingFields[0]!;
+      const text = clarify ? clarify(field, prompts[field]) : prompts[field];
+      if (text) await ask(text);
+      return "waiting";
     }
     switch (understanding.action) {
-      case "clarify": await ask(understanding.opinionAnchorRowId ? "这几组图片一次看不完，告诉我要先看哪一组？" : understanding.unavailable ? "暂时没能处理这条请求，请稍后重发。" : "你想让我处理刚才哪一部分？可以直接说要看的图或要做的事。"); return understanding.unavailable ? undefined : "waiting";
+      case "clarify": {
+        if (understanding.unavailable) { await ask("暂时没能处理这条请求，请稍后重发。"); return; }
+        const first = understanding.opinionAnchorRowId ? "这几组图片一次看不完，告诉我要先看哪一组？" : "你想让我处理刚才哪一部分？可以直接说要看的图或要做的事。";
+        const text = clarify ? clarify("instruction", first, "可以引用对应的消息，再告诉我要做什么，比如“总结这段话”。") : first;
+        if (text) await ask(text);
+        return "waiting";
+      }
       case "request_status":
         if (group.interactionAssistanceEnabled && group.groupExperienceEnabled && this.requestFeedbackService) this.requestFeedbackService.enqueueQuery(group.groupId, String(event.user_id));
         else await ask("本群暂未开启请求进度查询。");
@@ -1928,7 +2105,18 @@ export class BotApplication {
     this.pendingChatRankings.add(group.groupId);
     const now = new Date();
     try {
-      const members = input.period || days !== undefined ? await this.safeListGroupMembers(group.groupId) : [];
+      const mentioned = [...new Set(this.assistanceFacts(event).verifiedMentionUserIds.filter(id => id !== this.botQq))];
+      if (days !== undefined && mentioned.length > 1) {
+        await this.sendText(group.groupId, "一次只支持 @ 一位群友，请重新 @ 一个人就好。", String(event.message_id));
+        return true;
+      }
+      const text = Array.isArray(event.message) ? structuredRequestText(event.message) : event.message;
+      const label = days !== undefined && !isSystemCommandText(text, commands) ? rankingMemberLabel(text) : "";
+      const targeted = days !== undefined && (label || mentioned.length);
+      const read = this.transport.listGroupMembersStrict ?? this.transport.listGroupMembers;
+      const members = targeted && read
+        ? await refreshIdentityDirectory(() => read.call(this.transport, group.groupId, { refresh: true }))
+        : input.period || days !== undefined ? await this.safeListGroupMembers(group.groupId) : [];
       const current = await this.groupConfigService.getGroup(group.groupId);
       const currentPolicy = (await this.getRuntimeCommands()).find(command => command.id === "chat_ranking");
       if (current && current.enabled !== false && !this.isBlacklistedUser(current, String(event.user_id)) &&
@@ -1936,7 +2124,23 @@ export class BotApplication {
         if (input.archive) {
           await this.sendArchivedChatRanking(current, event, input.archive, now);
         } else if (input.period || days !== undefined) {
-          await service.send({ group: current, userId: String(event.user_id), sourceMessageId: String(event.message_id), members, now, period: input.period, days }, this.transport);
+          let target: { id: string; name: string } | undefined;
+          if (targeted) {
+            const resolved = resolveMemberIdentityQuery({ kind: "who", label: mentioned.length ? "" : label,
+              groupScoped: true, directedByTrustedBotMention: true }, {
+              group: current, userId: String(event.user_id), members, botQq: this.botQq,
+              targets: mentioned.map(userId => ({ userId, names: [], source: "mention" })),
+            });
+            const id = resolved.targetIds[0];
+            if (resolved.status !== "resolved" || !id || resolved.targetIds.length !== 1 || this.isBlacklistedUser(current, id)) {
+              await this.sendText(group.groupId, "没法确认要查的群友，请直接 @ 一位本群成员。", String(event.message_id));
+              return true;
+            }
+            const member = members.find(item => String(item.user_id) === id);
+            const name = resolveManualIdentityTarget(current, id, "mention")?.names[0] || member?.card?.trim() || member?.nickname?.trim();
+            if (id !== String(event.user_id)) target = { id, name: name?.replace(/[\r\n]+/gu, " ") || "这位群友" };
+          }
+          await service.send({ group: current, userId: String(event.user_id), target, sourceMessageId: String(event.message_id), members, now, period: input.period, days }, this.transport);
         }
       }
     } catch (error) {
@@ -1986,6 +2190,7 @@ export class BotApplication {
     }
     const facts = this.assistanceFacts(event);
     if (isSystemCommandText(text, commands) || !facts.hasAtBot || facts.images.length > 0) return undefined;
+    if (Array.isArray(event.message) && historyIntent(structuredRequestText(event.message))) return undefined;
     if (hasInlineSummaryContent(facts.text) || isQuotedContentSummaryRequest(facts.text, Boolean(facts.replyMessageId))) return undefined;
     if (!facts.replyMessageId && isBareChatSummaryRequest(facts.text)) return { request: null, now };
     // A time word and “分析” alone also occur in ordinary work/vision requests.
@@ -2787,7 +2992,7 @@ export class BotApplication {
           : await this.resolveImageEditReferences(groupId, event);
       editing ||= referenceImages.length > 0;
       if (editOnly && referenceImages.length === 0) {
-        await this.sendText(groupId, "把要修改的图片发给我，或回复那张图，再说说怎么改。最多可用 4 张参考图。"); return;
+        throw new ImageEditReferenceError("把要修改的图片发给我，或回复那张图，再说说怎么改。最多可用 4 张参考图。");
       }
       const requestKind: ImageRequestKind = avatarRequest
         ? "avatar_edit"
@@ -2950,7 +3155,12 @@ export class BotApplication {
         }
       }
       if (signal?.aborted) return;
-      if (error instanceof ImageEditReferenceError) { await this.sendText(groupId, error.message); return; }
+      if (error instanceof ImageEditReferenceError) {
+        const text = !ledgerRequestId && executionOptions.onMissingImageReference
+          ? executionOptions.onMissingImageReference(error.message) : error.message;
+        if (text) await this.sendText(groupId, text);
+        return;
+      }
       if (error instanceof ImageGenerationError) {
         if (error.code === "busy") { await this.sendText(groupId, "你的上一条图片请求仍在处理中，请完成后再试"); return; }
         if (error.code === "editing_not_configured") { await this.sendText(groupId, "尚未配置支持图片编辑的模型，请联系管理员"); return; }
@@ -2996,8 +3206,9 @@ export class BotApplication {
     const groupId = groupConfig.groupId;
     if (groupConfig.naturalImageRequestsEnabled === false) return;
     if (request.kind === "clarification") {
+      if (request.followup === "silent") return;
       const text = request.reason === "missing_reference"
-        ? "把要修改的图片发给我，或回复那张图，再说说怎么改。"
+        ? "把要修改的图片发给我，或回复那张图就行。"
         : request.reason === "reference_requires_edit_instruction"
           ? "附图后请明确说明怎么改，例如“把天空改成晚霞”"
           : request.reason === "avatar_syntax"
@@ -3013,7 +3224,17 @@ export class BotApplication {
               : request.reason === "missing_prompt"
                 ? "想生成什么画面？补充一下主体或场景吧。"
                 : undefined;
-      if (text) await this.sendText(groupId, text);
+      if (request.followup === "example") {
+        const examples = {
+          missing_reference: "改图要求已记下，还差原图。直接发图或引用原图就行。",
+          missing_prompt: "还差画面内容，比如“戴围巾的小熊”。",
+          missing_avatar_target: "还差头像对象，可以回复“自己的头像”或直接 @ 一位群友。",
+          avatar_syntax: "请直接 @ 一位群友，或回复“自己的头像”。",
+          missing_edit_instruction: "改图请求已收到，还差具体要求。可以回“修好”或“把背景换成海边”。",
+          invalid_ratio: "还需要有效的比例，比如“--比例 1:1”。",
+        };
+        await this.sendText(groupId, examples[request.reason as keyof typeof examples] ?? "可以说“把背景换成海边”。");
+      } else if (text) await this.sendText(groupId, text);
       return;
     }
     const commands = await this.getRuntimeCommands();
@@ -3044,7 +3265,8 @@ export class BotApplication {
       parsedMessage,
       {
         parsedPrompt: { prompt: request.prompt, ...(request.size ? { size: request.size } : {}) },
-        ...(request.kind === "generate" ? { ignoreMessageReferences: true } : {}),
+        ...(request.kind === "generate" ? { ignoreMessageReferences: true }
+          : { onMissingImageReference: handleOptions.onMissingImageReference }),
         sourceRowId: handleOptions.imageRequestSourceRowId,
         triggerSource: "natural",
         requestKind: request.kind === "edit" ? "edit" : "generation",

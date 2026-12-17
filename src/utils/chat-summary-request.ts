@@ -158,11 +158,15 @@ const DAY_CONTEXT_PATTERNS: Array<{ pattern: RegExp; dayOffset: number; labelPre
 const SUMMARY_SUFFIX_PATTERN =
   /(的?(聊天信息|聊天记录|群聊记录|群里记录|消息记录|消息|聊天)|都聊了啥|聊了啥|说了啥)$/;
 
+export function normalizeHistoryPeriod(text: string): string {
+  return text.replace(/(?:最近|过去|这|近)几天|(?:最近|过去|近)(?:一|1)周/gu, "近七天");
+}
+
 export function parseChatSummaryRequest(
   input: string,
   now = new Date(),
 ): ChatSummaryRequest | null {
-  let normalized = normalizeInput(input);
+  let normalized = normalizeHistoryPeriod(normalizeInput(input));
   // Only short read-only report aliases default to today; work reports do not.
   if (/^(?:(?:请|帮我|给我|麻烦)?(?:看(?:看|一下)?|查看|查(?:看|一下)?|发(?:一下|一份)?|来(?:一份|个)?|总结(?:一下)?)?\s*)?(?:(?:今天|今日|昨天|昨日)的?)?(?:本群|群聊|群里|聊天)?(?:的|实时)?(?:日报|每日总结|今日总结|群聊总结|聊天总结)[呢吧吗呀？?。！!]*$/u.test(normalized) ||
       /^(?:请|帮我)?(?:总结|汇总|回顾)(?:一下|下)?(?:本群|群聊|群里)(?:的)?(?:聊天|消息|记录)?[吧呢？?。！!]*$/u.test(normalized)) {

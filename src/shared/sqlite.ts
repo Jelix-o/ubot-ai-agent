@@ -1549,6 +1549,18 @@ const MIGRATIONS: readonly SqliteMigration[] = [
       }
     },
   },
+  {
+    version: 39,
+    name: "store-cloud-x-post-context",
+    apply: db => {
+      const columns = db.prepare("PRAGMA table_info(x_post_translations)").all();
+      for (const name of ["related_author", "related_display_name", "related_body", "related_translation", "body_translation"]) {
+        if (!columns.some(column => column.name === name)) {
+          db.exec(`ALTER TABLE x_post_translations ADD COLUMN ${name} TEXT`);
+        }
+      }
+    },
+  },
 ];
 
 const MAX_OUTBOX_DELIVERY_ATTEMPTS = 3;
