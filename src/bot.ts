@@ -4560,7 +4560,7 @@ export class BotApplication {
       explicitProfileTargetUserIds.includes(id) ? "" : token).trim();
     const workProfile = correction ?? parseMemberWorkProfileQuestion(memberQueryText);
     const profileQuestionIntent = Boolean(workProfile) || isMemberProfileQueryRequest(memberQueryText);
-    const profileAliasResolution = workProfile
+    let profileAliasResolution = workProfile
       ? resolveSavedAliasEvaluationTarget(groupConfig, workProfile.subject, true)
       : profileQuestionIntent
       ? resolveSavedAliasEvaluationTarget(groupConfig, normalizedUserInput)
@@ -4568,6 +4568,20 @@ export class BotApplication {
     const selfProfileQuery = workProfile
       ? !correction && /^(?:我|本人|自己)$/u.test(workProfile.subject)
       : profileQuestionIntent && /^(?:请(?:你)?|说说|讲讲|介绍(?:一下)?|告诉我)?(?:我|本人|自己)(?:的|常用|最|爱|喜欢|有|做|说话|聊天)/u.test(memberQueryText.replace(/\s+/gu, ""));
+    // Match a complete directory name only. Never infer a member from a typed account number.
+    if (workProfile?.subject && !selfProfileQuery && !correction && profileAliasResolution.status === "none" &&
+        !/^(?:他|她|这位|那位|@?\d+)$/u.test(workProfile.subject)) {
+      const read = this.transport.listGroupMembersStrict ?? this.transport.listGroupMembers;
+      const members = read ? await refreshIdentityDirectory(() =>
+        read.call(this.transport, groupConfig.groupId, { refresh: true })).catch(() => []) : [];
+      const name = normalizeSavedAliasMatchText(workProfile.subject);
+      const ids = new Set(members.filter(member => [member.card, member.nickname].some(value =>
+        value && normalizeSavedAliasMatchText(value) === name)).map(member => String(member.user_id)));
+      ids.delete(this.botQq);
+      if (ids.size === 1) profileAliasResolution = { status: "resolved",
+        target: { userId: [...ids][0]!, names: [workProfile.subject], source: "alias" } };
+      if (ids.size > 1) profileAliasResolution = { status: "ambiguous" };
+    }
     const memberProfileQueryIntent = profileQuestionIntent && (
       selfProfileQuery || explicitProfileTargetUserIds.length > 0 || profileAliasResolution.status !== "none" ||
       Boolean(workProfile) || isUnresolvedMemberProfileQuery(memberQueryText)
@@ -4958,6 +4972,9 @@ export class BotApplication {
       messageContext.interactionTargets.length > 0,
     ) || savedAliasResolution.status === "ambiguous");
     const targetedMemberProfileRequested = memberProfileQueryRequested && evaluationTargetUserIds.length === 1;
+    if (memberProfileQueryRequested) logInfo("Member profile lookup isolated from web search.", {
+      resolution: savedAliasResolution.status, targets: evaluationTargetUserIds.length,
+    });
     const memberQueryDiagnostics = {
       memberQueryType: memberProfileQueryRequested ? "member_profile" : "none",
       memberQueryResolutionSource: selfProfileQuery ? "self" : explicitEvaluationTargetUserIds.length ? "member_object" : savedAliasResolution.status === "resolved" ? "saved_alias" : "none",
@@ -5182,7 +5199,7 @@ export class BotApplication {
     const memeTags = allowMemeForReply
       ? await this.memeLibraryService?.getReplyTags?.() ?? [] : [];
     const workProfileInstruction = targetedMemberProfileRequested && workProfile
-      ? "只用本轮提供的该成员已保存资料回答。区分月薪和年薪。问年薪但只记录了月薪时，说明年薪未记录，并可准确转述记录的月薪。不得把月薪乘以十二作为年薪，也不要用其他成员或群聊线索补全。"
+      ? "只用本轮提供的该成员已保存资料逐项回答，缺失的项目明确说没有记录，不能猜测或用搜索结果补充。区分月薪和年薪。问年薪但只记录了月薪时，说明年薪未记录，并可准确转述记录的月薪。不得把月薪乘以十二作为年薪，也不要用其他成员或群聊线索补全。"
       : undefined;
     const scenarioInstruction = [options.scenarioInstruction, replyLengthInstruction, visualIdentityInstruction, workProfileInstruction,
       !targetedMemberProfileRequested ? replyPolicy.instruction(replyPlan, conversationState, {

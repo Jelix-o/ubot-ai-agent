@@ -2705,6 +2705,34 @@ test("unified replay: member clarifications accept scoped replies and member-onl
   assert.equal(u.inputs.length, 0);
 });
 
+test("profile isolation: image discussion, compound pay query and pronoun never search", async t => {
+  const profiles = ["20002", "20003"].map(subjectUserId => ({ subjectUserId, groupId: GROUP_ID,
+    id: subjectUserId, title: "资料", content: "月薪已记录", type: "member_profile", enabled: true, source: "admin" }));
+  const f = conversationReplay(t, { onlineLookupEnabled: true, manualIdentities: [
+    { userIds: ["20002"], names: ["成员甲"] },
+  ] }, false, { async list() { return profiles; }, async listRelevantEnabled() { return []; } } as unknown as TestBotOptions["groupMemoryStore"]);
+  let searches = 0;
+  Object.assign(f.bot, { realtimeLookupService: { async lookup() { searches++; } } });
+  t.mock.method(f.transport, "listGroupMembersStrict", async () => [
+    { user_id: 20002, nickname: "甲昵称", card: "同名" }, { user_id: 20003, card: "同名" },
+  ]);
+  const u = unifiedReplay(t, f, input => ({ action: input.facts.attachmentCount ? "vision" : "web_lookup" }));
+  await u.run(f.add("这是成员甲的自述", USER_ID, { image: true }));
+  f.ack();
+  for (const text of ["成员甲在哪里上班，一年能赚多少钱", "他一年能赚多少钱", "甲昵称在哪个城市工作", "成员甲平时喜欢干什么"]) {
+    const before = f.ai.calls.length;
+    await u.run(f.add(text));
+    assert.equal(f.ai.calls.length, before + 1, text);
+    assert.deepEqual(f.identity().groupMemories?.map(item => item.id), ["20002"], text);
+    assert.deepEqual(f.ai.calls.at(-1)?.history, []);
+    f.ack();
+  }
+  await u.run(f.add("同名一个月能挣多少"));
+  assert.match(identityOutbox(f).at(-1)?.text ?? "", /唯一|哪位/);
+  assert.equal(searches, 0);
+  assert.equal(u.inputs.length, 1);
+});
+
 test("unified replay: employer and pay questions use the corrected member's approved profile", async t => {
   const profiles = [
     { id: "profile-a", subjectUserId: "20002", content: "在甲样例公司任职，月薪 9000 元。" },

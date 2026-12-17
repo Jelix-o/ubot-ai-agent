@@ -79,6 +79,22 @@ class FakeRuntimeAiService implements RuntimeAiService {
   }
 }
 
+test("history analysis honors configured budget and maps xhigh to DS max only for synthesis", async () => {
+  const requests: any[] = [];
+  const service = new OpenAiService("https://example.test", "test", "deepseek-flash", {
+    async create(body: any) {
+      requests.push(body);
+      return { choices: [{ message: { content: "ok" } }] };
+    },
+  } as never, { maxCompletionTokens: 65536, reasoningEffort: "xhigh" });
+  for (const mode of ["history_final", "history_scan", "quote_selection"]) {
+    await service.answerChatHistory(JSON.stringify({mode, lines: []}), new AbortController().signal);
+  }
+  assert.deepEqual(requests.map(r => [r.max_tokens, r.reasoning_effort, r.thinking.type]), [
+    [65536, "max", "enabled"], [512, undefined, "disabled"], [512, undefined, "disabled"],
+  ]);
+});
+
 test("explicit history: only DS receives evidence with high thinking, no retries or fallback", async t => {
   const store = await createSettingsStore(t);
   const fallback = new FakeRuntimeAiService(makeHealth("fallback", "https://fallback.example/v1"));

@@ -4897,6 +4897,20 @@ test("member profile query reproduces chicken wording with only its approved pro
   assert.equal(transport.sent.length, 1);
 });
 
+test("member profile query overrides a forced web lookup on employment and pay", async () => {
+  const { app, aiService, realtimeLookupService } = createMemberProfileQueryFixture();
+  for (const text of ["鸡哥在哪里上班，一年能赚多少钱", "鸡哥是干什么工作的", "鸡哥一个月能挣多少", "鸡哥在哪个城市工作"]) {
+    await app.handleGroupMessage(createEvent([
+      { type: "at", data: { qq: "12345" } }, { type: "text", data: { text } },
+    ], 1569671790, 67890, 9900 + aiService.calls.length), undefined, undefined, {
+      requestUnderstanding: { action: "web_lookup", relation: "new", sourceRowIds: [1], missingFields: [], modelId: "judge", model: "judge" },
+    });
+    assert.deepEqual(aiService.calls.at(-1)?.identityContext?.groupMemories?.map(x => x.id), ["chicken"], text);
+  }
+  assert.equal(aiService.calls.length, 4);
+  assert.equal(realtimeLookupService.calls.length, 0);
+});
+
 test("member profile query recognizes language, style, interests and work questions through a unique alias", async () => {
   const { app, aiService, reads } = createMemberProfileQueryFixture();
   const questions = [

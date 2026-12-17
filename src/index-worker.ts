@@ -847,9 +847,12 @@ export class WorkerApp {
     const addressedWorkProfileQuestion = canonical && (parsed.hasAtBot || parsed.replyMessageId) && parseMemberWorkProfileQuestion(plainText);
     const correction = canonical && parsed.hasAtBot && !parsed.images.length && !parsed.verifiedMentionUserIds.length &&
       parseMemberWorkProfileCorrection(plainText);
-    const priorWorkProfile = correction && policy.includeRecent && !saved?.result
+    const profilePronoun = addressedWorkProfileQuestion && /^(?:那|那么)?[他她]$/u.test(addressedWorkProfileQuestion.subject)
+      && !parsed.images.length && !parsed.verifiedMentionUserIds.length;
+    const priorWorkProfile = (correction || profilePronoun) && policy.includeRecent && !saved?.result
       ? this.requestIntents.latestAddressedMessage(message) : undefined;
-    const workProfileAnchor = priorWorkProfile && parseMemberWorkProfileQuestion(priorWorkProfile.text) ? priorWorkProfile : undefined;
+    const workProfileAnchor = priorWorkProfile && this.requestIntents.isReplyToRequest(message, priorWorkProfile.id) &&
+      parseMemberWorkProfileQuestion(priorWorkProfile.text) ? priorWorkProfile : undefined;
     const explicitSelfFollowUp = isExplicitSelfFollowUp(message.text);
     const rows = policy.includeRecent
       ? explicitSelfFollowUp ? this.requestIntents.followUpCandidates(message) : this.requestIntents.candidates(message)
@@ -1161,10 +1164,25 @@ export class WorkerApp {
           await this.trackAssistedRequest(message, "conversation");
           if (route) this.contextRepository.orchestration.setTaskStatus(message.id, "running");
           const event = this.buildEvent(message);
-          const effective = !message.text.trim() ? { ...event, message: [...(Array.isArray(event.message) ? event.message : []), { type: "text" as const, data: { text: understanding.action === "chat" && parsed?.replyMessageId ? "回应我引用的内容。" : `请结合我刚发的内容回应：\n${sourceText || "[图片消息]"}` } }] } : event;
+          let effective = !message.text.trim() ? { ...event, message: [...(Array.isArray(event.message) ? event.message : []), { type: "text" as const, data: { text: understanding.action === "chat" && parsed?.replyMessageId ? "回应我引用的内容。" : `请结合我刚发的内容回应：\n${sourceText || "[图片消息]"}` } }] } : event;
           const correction = understanding.modelId === "host" && understanding.action === "chat" &&
             understanding.relation === "follow_up" && parsed?.hasAtBot && !parsed.images.length && !parsed.verifiedMentionUserIds.length
             ? parseMemberWorkProfileCorrection(plain) : undefined;
+          const followUp = understanding.modelId === "host" && understanding.action === "chat" &&
+            understanding.relation === "follow_up" && !parsed?.images.length && !parsed?.verifiedMentionUserIds.length
+            ? parseMemberWorkProfileQuestion(plain) : undefined;
+          if (followUp && /^(?:那|那么)?[他她]$/u.test(followUp.subject) && evidence[0]?.user_id === message.user_id) {
+            const previous = restoreCanonicalMessageSegments(evidence[0].canonical_segments_json);
+            const subject = previous && parseMemberWorkProfileQuestion(structuredRequestText(previous))?.subject;
+            const mentions = previous?.filter(segment => typeof segment !== "string" && segment.type === "at" &&
+              String(segment.data?.qq) !== this.options.botApp.getBotQq()) ?? [];
+            if (subject || mentions.length) {
+              effective = { ...event, message: [
+                { type: "at", data: { qq: this.options.botApp.getBotQq() } }, ...mentions,
+                { type: "text", data: { text: (subject ?? "") + followUp.question } },
+              ] };
+            }
+          }
           const previousWorkQuestion = correction && evidence[0]?.user_id === message.user_id
             ? parseMemberWorkProfileQuestion(evidence[0].text) : undefined;
           await this.options.botApp.handleGroupMessage(effective, controller.signal, route, {
